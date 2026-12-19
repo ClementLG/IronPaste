@@ -23,10 +23,11 @@ class Paste(db.Model):
 
     id = db.Column(db.String(32), primary_key=True)
     content = db.Column(db.Text, nullable=False)
+    content_size = db.Column(db.Integer, nullable=False, default=0)
     is_encrypted = db.Column(db.Boolean, nullable=False, default=True)
     language = db.Column(db.String(32), nullable=True)
     delete_token_hash = db.Column(db.String(64), nullable=False)
-    expires_at = db.Column(db.DateTime, nullable=True, index=True)
+    expires_at = db.Column(db.DateTime, nullable=False, index=True)
     max_reads = db.Column(db.Integer, nullable=True)
     read_count = db.Column(db.Integer, nullable=False, default=0)
 

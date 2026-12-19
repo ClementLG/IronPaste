@@ -1,14 +1,34 @@
 // ironpaste/static/js/crypto.js
-// Client-side end-to-end encryption using Web Crypto API (AES-256-GCM + PBKDF2-SHA256).
+// Client-side end-to-end encryption using native Web Crypto API
+// (100% compatible across desktop, mobile, Safari, Firefox, Chrome & Tor Browser — zero WASM).
+//
+// Envelope v2: PBKDF2-HMAC-SHA512 (600,000 default / 1,000,000 high), 256-bit salt,
+//              AES-256-GCM with AAD header binding and 256-byte bucket size padding.
+// Envelope v1: Backward-compatible decryption for PBKDF2-HMAC-SHA256 (128-bit salt).
 
 const cryptoUtils = (() => {
-  const FORMAT_VERSION = 1;
-  const KDF_NAME = 'PBKDF2-SHA256';
-  const PBKDF2_ITERATIONS = 600000;
-  const MIN_PBKDF2_ITERATIONS = 100000;
+  const CURRENT_VERSION = 2;
+  const KDF_PROFILES = {
+    standard: {
+      name: 'PBKDF2-SHA512',
+      hash: 'SHA-512',
+      iterations: 600000,
+    },
+    high: {
+      name: 'PBKDF2-SHA512',
+      hash: 'SHA-512',
+      iterations: 1000000,
+    },
+  };
+
+  const SUPPORTED_KDFS = {
+    'PBKDF2-SHA256': { hash: 'SHA-256', minIter: 100000, saltBytes: 16 },
+    'PBKDF2-SHA512': { hash: 'SHA-512', minIter: 210000, saltBytes: 32 },
+  };
+
   const MAX_PBKDF2_ITERATIONS = 5000000;
-  const SALT_BYTES = 16;
   const IV_BYTES = 12;
+  const PAD_BLOCK_BYTES = 256;
   const CHUNK_SIZE = 0x8000; // 32 KiB chunks to prevent call stack overflow
 
   function ensureWebCrypto() {
@@ -37,12 +57,23 @@ const cryptoUtils = (() => {
     return bytes;
   }
 
+  function padJsonBytes(bytes) {
+    const rem = bytes.length % PAD_BLOCK_BYTES;
+    const padLen = rem === 0 ? 0 : PAD_BLOCK_BYTES - rem;
+    if (padLen === 0) return bytes;
+    const padded = new Uint8Array(bytes.length + padLen);
+    padded.set(bytes);
+    // Trailing ASCII spaces (0x20) are valid JSON whitespace and obscure exact plaintext length
+    padded.fill(0x20, bytes.length);
+    return padded;
+  }
+
   function buildAad(version, kdf, iterations, saltB64) {
     const enc = new TextEncoder();
     return enc.encode(`ironpaste|v=${version}|kdf=${kdf}|iter=${iterations}|salt=${saltB64}`);
   }
 
-  async function deriveKey(password, salt, iterations) {
+  async function deriveKey(password, salt, iterations, hashName) {
     ensureWebCrypto();
     const enc = new TextEncoder();
     const keyMaterial = await window.crypto.subtle.importKey(
@@ -57,7 +88,7 @@ const cryptoUtils = (() => {
         name: 'PBKDF2',
         salt,
         iterations,
-        hash: 'SHA-256',
+        hash: hashName,
       },
       keyMaterial,
       { name: 'AES-GCM', length: 256 },
@@ -67,23 +98,34 @@ const cryptoUtils = (() => {
   }
 
   /**
-   * Encrypts text + language metadata into a versioned authenticated JSON envelope.
+   * Encrypts text + language metadata into a v2 authenticated JSON envelope.
+   * @param {string} text
+   * @param {string} language
+   * @param {string} password
+   * @param {'standard'|'high'} [strength='standard']
    */
-  async function encryptPayload(text, language, password) {
+  async function encryptPayload(text, language, password, strength = 'standard') {
     ensureWebCrypto();
+    const profile = KDF_PROFILES[strength] || KDF_PROFILES.standard;
+    const kdfSpec = SUPPORTED_KDFS[profile.name];
+
     const enc = new TextEncoder();
-    const salt = window.crypto.getRandomValues(new Uint8Array(SALT_BYTES));
+    const salt = window.crypto.getRandomValues(new Uint8Array(kdfSpec.saltBytes));
     const iv = window.crypto.getRandomValues(new Uint8Array(IV_BYTES));
     const saltB64 = uint8ArrayToBase64(salt);
     const ivB64 = uint8ArrayToBase64(iv);
 
-    const key = await deriveKey(password, salt, PBKDF2_ITERATIONS);
-    const aad = buildAad(FORMAT_VERSION, KDF_NAME, PBKDF2_ITERATIONS, saltB64);
+    const key = await deriveKey(password, salt, profile.iterations, profile.hash);
+    const aad = buildAad(CURRENT_VERSION, profile.name, profile.iterations, saltB64);
 
-    const innerJson = JSON.stringify({
-      text,
-      language: language || 'text',
-    });
+    const innerBytes = padJsonBytes(
+      enc.encode(
+        JSON.stringify({
+          text,
+          language: language || 'text',
+        })
+      )
+    );
 
     const ciphertextBuf = await window.crypto.subtle.encrypt(
       {
@@ -92,13 +134,13 @@ const cryptoUtils = (() => {
         additionalData: aad,
       },
       key,
-      enc.encode(innerJson)
+      innerBytes
     );
 
     return JSON.stringify({
-      v: FORMAT_VERSION,
-      kdf: KDF_NAME,
-      iter: PBKDF2_ITERATIONS,
+      v: CURRENT_VERSION,
+      kdf: profile.name,
+      iter: profile.iterations,
       salt: saltB64,
       iv: ivB64,
       ct: uint8ArrayToBase64(new Uint8Array(ciphertextBuf)),
@@ -106,7 +148,7 @@ const cryptoUtils = (() => {
   }
 
   /**
-   * Decrypts a versioned JSON envelope and returns { text, language } or null on failure.
+   * Decrypts a v1 or v2 authenticated JSON envelope and returns { text, language } or null.
    */
   async function decryptPayload(envelopeStr, password) {
     try {
@@ -114,12 +156,11 @@ const cryptoUtils = (() => {
       const envelope = JSON.parse(envelopeStr);
       if (
         !envelope ||
-        envelope.v !== FORMAT_VERSION ||
-        envelope.kdf !== KDF_NAME ||
+        (envelope.v !== 1 && envelope.v !== 2) ||
+        typeof envelope.kdf !== 'string' ||
+        !Object.prototype.hasOwnProperty.call(SUPPORTED_KDFS, envelope.kdf) ||
         typeof envelope.iter !== 'number' ||
         !Number.isInteger(envelope.iter) ||
-        envelope.iter < MIN_PBKDF2_ITERATIONS ||
-        envelope.iter > MAX_PBKDF2_ITERATIONS ||
         typeof envelope.salt !== 'string' ||
         typeof envelope.iv !== 'string' ||
         typeof envelope.ct !== 'string'
@@ -127,15 +168,20 @@ const cryptoUtils = (() => {
         return null;
       }
 
+      const kdfSpec = SUPPORTED_KDFS[envelope.kdf];
+      if (envelope.iter < kdfSpec.minIter || envelope.iter > MAX_PBKDF2_ITERATIONS) {
+        return null;
+      }
+
       const salt = base64ToUint8Array(envelope.salt);
       const iv = base64ToUint8Array(envelope.iv);
       const ciphertext = base64ToUint8Array(envelope.ct);
 
-      if (salt.length !== SALT_BYTES || iv.length !== IV_BYTES || ciphertext.length < 16) {
+      if (salt.length !== kdfSpec.saltBytes || iv.length !== IV_BYTES || ciphertext.length < 16) {
         return null;
       }
 
-      const key = await deriveKey(password, salt, envelope.iter);
+      const key = await deriveKey(password, salt, envelope.iter, kdfSpec.hash);
       const aad = buildAad(envelope.v, envelope.kdf, envelope.iter, envelope.salt);
 
       const plaintextBuf = await window.crypto.subtle.decrypt(
@@ -164,11 +210,10 @@ const cryptoUtils = (() => {
 
   /**
    * Generates a cryptographically strong, unbiased random password using rejection sampling.
+   * Default 43 chars (64-char alphabet) = 258 bits of entropy (>= 128-bit post-quantum vs Grover).
    */
-  function generatePassword(length = 24) {
+  function generatePassword(length = 43) {
     const charset = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_';
-    // charset.length is 64 (power of two), zero modulo bias with 0x3f mask,
-    // still use rejection sampling for generality if charset changes.
     const maxUnbiased = Math.floor(256 / charset.length) * charset.length;
     const result = [];
     const buf = new Uint8Array(length * 2);

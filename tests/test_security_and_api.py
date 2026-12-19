@@ -147,17 +147,22 @@ class IronPasteSecurityTestCase(unittest.TestCase):
         bad_payloads = [
             None,
             {},
-            {"content": ""},
-            {"content": "   "},
-            {"content": 12345},
-            {"content": "ok", "isEncrypted": "yes"},
-            {"content": "ok", "isEncrypted": False, "language": "invalid-lang"},
-            {"content": "ok", "isEncrypted": True, "maxReads": 0},
-            {"content": "ok", "isEncrypted": True, "maxReads": -1},
-            {"content": "ok", "isEncrypted": True, "maxReads": True},
-            {"content": "ok", "isEncrypted": True, "maxReads": "1"},
+            {"content": "", "expiration": 3600},
+            {"content": "   ", "expiration": 3600},
+            {"content": 12345, "expiration": 3600},
+            {"content": "ok", "isEncrypted": "yes", "expiration": 3600},
+            {"content": "ok", "isEncrypted": False, "language": "invalid-lang", "expiration": 3600},
+            {"content": "ok", "isEncrypted": True, "maxReads": 0, "expiration": 3600},
+            {"content": "ok", "isEncrypted": True, "maxReads": -1, "expiration": 3600},
+            {"content": "ok", "isEncrypted": True, "maxReads": True, "expiration": 3600},
+            {"content": "ok", "isEncrypted": True, "maxReads": "1", "expiration": 3600},
+            # Missing / eternal / out-of-bounds expiration strictly forbidden (anti-cheat)
+            {"content": "ok", "isEncrypted": True},
+            {"content": "ok", "isEncrypted": True, "expiration": None},
+            {"content": "ok", "isEncrypted": True, "expiration": 0},
             {"content": "ok", "isEncrypted": True, "expiration": -10},
-            {"content": "ok", "isEncrypted": True, "expiration": 10},
+            {"content": "ok", "isEncrypted": True, "expiration": 59},
+            {"content": "ok", "isEncrypted": True, "expiration": 30 * 24 * 3600 + 1},
             {"content": "ok", "isEncrypted": True, "expiration": 999999999999},
             {"content": "ok", "isEncrypted": True, "expiration": False},
         ]
@@ -166,11 +171,21 @@ class IronPasteSecurityTestCase(unittest.TestCase):
             self.assertEqual(resp.status_code, 400, f"Expected 400 for {payload!r}")
             self.assertIn("error", resp.get_json())
 
+    def test_expiration_boundaries_min_and_max_allowed(self):
+        # 1 minute (60s) and 30 days (2,592,000s) must succeed
+        for exp in (60, 30 * 24 * 3600):
+            resp = self.client.post(
+                "/api/pastes",
+                json={"content": f"exp-{exp}", "isEncrypted": True, "expiration": exp},
+            )
+            self.assertEqual(resp.status_code, 201)
+            self.assertEqual(resp.get_json()["expires_in"], exp)
+
     def test_oversized_paste_rejected_with_413(self):
         oversized = "a" * (1024 * 1024 + 10)
         resp = self.client.post(
             "/api/pastes",
-            json={"content": oversized, "isEncrypted": False, "language": "text"},
+            json={"content": oversized, "isEncrypted": False, "language": "text", "expiration": 3600},
         )
         self.assertEqual(resp.status_code, 413)
 
@@ -219,7 +234,7 @@ class IronPasteSecurityTestCase(unittest.TestCase):
     def test_view_shell_does_not_burn_paste(self):
         create_resp = self.client.post(
             "/api/pastes",
-            json={"content": "one-time-secret", "isEncrypted": True, "maxReads": 1},
+            json={"content": "one-time-secret", "isEncrypted": True, "maxReads": 1, "expiration": 3600},
         )
         paste_id = create_resp.get_json()["id"]
 
@@ -302,7 +317,7 @@ class IronPasteSecurityTestCase(unittest.TestCase):
             client = app.test_client()
             create_resp = client.post(
                 "/api/pastes",
-                json={"content": "atomic-secret", "isEncrypted": True, "maxReads": 1},
+                json={"content": "atomic-secret", "isEncrypted": True, "maxReads": 1, "expiration": 3600},
             )
             self.assertEqual(create_resp.status_code, 201)
             paste_id = create_resp.get_json()["id"]
@@ -345,9 +360,9 @@ class IronPasteSecurityTestCase(unittest.TestCase):
             db.create_all()
 
         c = rl_app.test_client()
-        r1 = c.post("/api/pastes", json={"content": "a", "isEncrypted": True})
-        r2 = c.post("/api/pastes", json={"content": "b", "isEncrypted": True})
-        r3 = c.post("/api/pastes", json={"content": "c", "isEncrypted": True})
+        r1 = c.post("/api/pastes", json={"content": "a", "isEncrypted": True, "expiration": 3600})
+        r2 = c.post("/api/pastes", json={"content": "b", "isEncrypted": True, "expiration": 3600})
+        r3 = c.post("/api/pastes", json={"content": "c", "isEncrypted": True, "expiration": 3600})
 
         self.assertEqual(r1.status_code, 201)
         self.assertEqual(r2.status_code, 201)
@@ -381,7 +396,7 @@ class IronPasteSecurityTestCase(unittest.TestCase):
     def test_unlimited_paste_does_not_track_read_count(self):
         r = self.client.post(
             "/api/pastes",
-            json={"content": "public-text", "isEncrypted": False, "language": "text"},
+            json={"content": "public-text", "isEncrypted": False, "language": "text", "expiration": 3600},
         )
         paste_id = r.get_json()["id"]
 
@@ -398,7 +413,7 @@ class IronPasteSecurityTestCase(unittest.TestCase):
     def test_multi_read_paste_lifecycle(self):
         r = self.client.post(
             "/api/pastes",
-            json={"content": "two-reads", "isEncrypted": True, "maxReads": 2},
+            json={"content": "two-reads", "isEncrypted": True, "maxReads": 2, "expiration": 3600},
         )
         paste_id = r.get_json()["id"]
 
@@ -409,25 +424,32 @@ class IronPasteSecurityTestCase(unittest.TestCase):
         # Read 1: remaining_reads = 1, not burned
         r1 = self.client.post(f"/api/pastes/{paste_id}/read")
         self.assertEqual(r1.status_code, 200)
-        self.assertFalse(r1.get_json()["burned"])
-        self.assertEqual(r1.get_json()["remaining_reads"], 1)
+        b1 = r1.get_json()
+        self.assertFalse(b1["burned"])
+        self.assertEqual(b1["max_reads"], 2)
+        self.assertEqual(b1["read_count"], 1)
+        self.assertEqual(b1["remaining_reads"], 1)
 
         # Before read 2: will_burn is now true
         p2 = self.client.get(f"/{paste_id}")
         self.assertIn('data-will-burn="true"', p2.get_data(as_text=True))
+        self.assertIn("2 of 2", p2.get_data(as_text=True))
 
         # Read 2: burned = True, remaining_reads = 0
         r2 = self.client.post(f"/api/pastes/{paste_id}/read")
         self.assertEqual(r2.status_code, 200)
-        self.assertTrue(r2.get_json()["burned"])
-        self.assertEqual(r2.get_json()["remaining_reads"], 0)
+        b2 = r2.get_json()
+        self.assertTrue(b2["burned"])
+        self.assertEqual(b2["max_reads"], 2)
+        self.assertEqual(b2["read_count"], 2)
+        self.assertEqual(b2["remaining_reads"], 0)
 
         # Read 3: gone
         r3 = self.client.post(f"/api/pastes/{paste_id}/read")
         self.assertEqual(r3.status_code, 404)
 
     def test_whitespace_delete_token_rejected(self):
-        r = self.client.post("/api/pastes", json={"content": "abc", "isEncrypted": True})
+        r = self.client.post("/api/pastes", json={"content": "abc", "isEncrypted": True, "expiration": 3600})
         paste_id = r.get_json()["id"]
         del_r = self.client.delete(
             f"/api/pastes/{paste_id}",
@@ -446,7 +468,7 @@ class IronPasteSecurityTestCase(unittest.TestCase):
                 db.create_all()
 
             client = app.test_client()
-            r = client.post("/api/pastes", json={"content": "del-me", "isEncrypted": True})
+            r = client.post("/api/pastes", json={"content": "del-me", "isEncrypted": True, "expiration": 3600})
             paste_id = r.get_json()["id"]
             token = r.get_json()["delete_token"]
 
@@ -478,7 +500,7 @@ class IronPasteSecurityTestCase(unittest.TestCase):
         big_ciphertext = "A" * (2 * 1024 * 1024)
         resp = self.client.post(
             "/api/pastes",
-            json={"content": big_ciphertext, "isEncrypted": True},
+            json={"content": big_ciphertext, "isEncrypted": True, "expiration": 3600},
         )
         self.assertEqual(resp.status_code, 201)
 
@@ -489,6 +511,8 @@ class IronPasteSecurityTestCase(unittest.TestCase):
             "/static/css/style.css",
             "/static/js/crypto.js",
             "/static/js/highlight.js",
+            "/static/js/markdown.js",
+            "/static/js/qrcode.js",
             "/static/js/main.js",
             "/static/js/theme.js",
             "/static/favicon.svg",
@@ -507,6 +531,146 @@ class IronPasteSecurityTestCase(unittest.TestCase):
         res_cleanup = runner.invoke(args=["cleanup-expired"])
         self.assertEqual(res_cleanup.exit_code, 0)
         self.assertIn("Purged 0 expired paste(s).", res_cleanup.output)
+
+    def test_init_db_upgrades_legacy_table_missing_content_size(self):
+        from sqlalchemy import inspect as sa_inspect, text as sa_text
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_file = os.path.join(tmpdir, "legacy.db")
+            legacy_app = create_app(
+                "testing",
+                config_overrides={"SQLALCHEMY_DATABASE_URI": f"sqlite:///{db_file}"},
+            )
+            with legacy_app.app_context():
+                # Create an older schema without `content_size`
+                with db.engine.begin() as conn:
+                    conn.execute(
+                        sa_text(
+                            "CREATE TABLE pastes ("
+                            "id VARCHAR(32) PRIMARY KEY, "
+                            "content TEXT NOT NULL, "
+                            "is_encrypted BOOLEAN NOT NULL, "
+                            "language VARCHAR(32), "
+                            "delete_token_hash VARCHAR(64) NOT NULL, "
+                            "expires_at DATETIME NOT NULL, "
+                            "max_reads INTEGER, "
+                            "read_count INTEGER NOT NULL DEFAULT 0)"
+                        )
+                    )
+                    conn.execute(
+                        sa_text(
+                            "INSERT INTO pastes (id, content, is_encrypted, delete_token_hash, expires_at, read_count) "
+                            "VALUES ('legacy123456', 'hello-legacy', 1, '0000000000000000000000000000000000000000000000000000000000000000', '2099-01-01 00:00:00', 0)"
+                        )
+                    )
+
+            res = legacy_app.test_cli_runner().invoke(args=["init-db"])
+            self.assertEqual(res.exit_code, 0)
+
+            with legacy_app.app_context():
+                cols = {c["name"] for c in sa_inspect(db.engine).get_columns("pastes")}
+                self.assertIn("content_size", cols)
+                p = db.session.get(Paste, "legacy123456")
+                self.assertEqual(p.content_size, len("hello-legacy"))
+
+            # Creating a new paste now succeeds cleanly
+            c = legacy_app.test_client()
+            r = c.post("/api/pastes", json={"content": "new-paste", "isEncrypted": True, "expiration": 3600})
+            self.assertEqual(r.status_code, 201)
+
+            with legacy_app.app_context():
+                db.session.remove()
+                db.engine.dispose()
+
+    # ------------------------------------------------------------------
+    # Global Storage Quotas (Anti-Disk-Exhaustion DoS)
+    # ------------------------------------------------------------------
+
+    def test_paste_count_quota_returns_507_and_purges_expired_first(self):
+        q_app = create_app(
+            "testing",
+            config_overrides={
+                "MAX_PASTE_COUNT": 2,
+                "MAX_TOTAL_STORAGE_MB": 0,
+            },
+        )
+        with q_app.app_context():
+            db.create_all()
+
+        c = q_app.test_client()
+        r1 = c.post("/api/pastes", json={"content": "p1", "isEncrypted": True, "expiration": 3600})
+        r2 = c.post("/api/pastes", json={"content": "p2", "isEncrypted": True, "expiration": 3600})
+        self.assertEqual(r1.status_code, 201)
+        self.assertEqual(r2.status_code, 201)
+
+        # Third paste exceeds MAX_PASTE_COUNT -> 507
+        r3 = c.post("/api/pastes", json={"content": "p3", "isEncrypted": True, "expiration": 3600})
+        self.assertEqual(r3.status_code, 507)
+        self.assertIn("error", r3.get_json())
+
+        # Expire p1 -> next creation auto-purges expired pastes and succeeds!
+        p1_id = r1.get_json()["id"]
+        with q_app.app_context():
+            p1 = db.session.get(Paste, p1_id)
+            p1.expires_at = utcnow_naive() - timedelta(seconds=10)
+            db.session.commit()
+
+        r4 = c.post("/api/pastes", json={"content": "p4", "isEncrypted": True, "expiration": 3600})
+        self.assertEqual(r4.status_code, 201)
+
+        with q_app.app_context():
+            db.session.remove()
+            db.engine.dispose()
+
+    def test_total_storage_mb_quota_enforced(self):
+        q_app = create_app(
+            "testing",
+            config_overrides={
+                "MAX_PASTE_COUNT": 0,
+                "MAX_TOTAL_STORAGE_MB": 1,  # 1 MiB total storage quota
+            },
+        )
+        with q_app.app_context():
+            db.create_all()
+
+        c = q_app.test_client()
+        chunk_600k = "x" * (600 * 1024)
+        r1 = c.post(
+            "/api/pastes",
+            json={"content": chunk_600k, "isEncrypted": False, "language": "text", "expiration": 3600},
+        )
+        self.assertEqual(r1.status_code, 201)
+
+        # Second 600 KiB paste would push total to 1.2 MiB > 1 MiB -> 507
+        r2 = c.post(
+            "/api/pastes",
+            json={"content": chunk_600k, "isEncrypted": False, "language": "text", "expiration": 3600},
+        )
+        self.assertEqual(r2.status_code, 507)
+
+        # Smaller 200 KiB paste still fits within 1 MiB -> 201
+        chunk_200k = "y" * (200 * 1024)
+        r3 = c.post(
+            "/api/pastes",
+            json={"content": chunk_200k, "isEncrypted": False, "language": "text", "expiration": 3600},
+        )
+        self.assertEqual(r3.status_code, 201)
+
+        with q_app.app_context():
+            db.session.remove()
+            db.engine.dispose()
+
+    def test_index_has_no_never_option_and_about_mentions_post_quantum(self):
+        idx_html = self.client.get("/").get_data(as_text=True)
+        self.assertNotIn(">Never<", idx_html)
+        self.assertIn('id="custom-expiration-value"', idx_html)
+        self.assertIn("0 B / 1024 KiB", idx_html)
+        self.assertIn("?v=", idx_html)
+
+        about_html = self.client.get("/about").get_data(as_text=True)
+        self.assertIn("Post-Quantum", about_html)
+        self.assertIn("NIST", about_html)
+        self.assertIn("ANSSI", about_html)
 
 
 if __name__ == "__main__":

@@ -16,11 +16,15 @@ IronPaste is a hardened, zero-knowledge web application for sharing text and cod
 
 ## Features
 
-- **Client-Side End-to-End Encryption**: Pastes (text **and** language choice) are encrypted in the browser with **AES-256-GCM** using keys derived via **PBKDF2-SHA256 (600,000 iterations)** and bound to the versioned envelope header with Authenticated Associated Data (AAD).
+- **Post-Quantum Resistant End-to-End Encryption (NIST / ANSSI Standards)**: Pastes (text **and** language choice) are padded to 256-byte buckets and encrypted in the browser with purely symmetric **AES-256-GCM**, **PBKDF2-HMAC-SHA512 (600,000 default / 1,000,000 High iterations)**, 256-bit salts, and 256-bit generated passwords (43 chars). With no RSA/ECC vulnerable to Shor's algorithm and a >= 128-bit post-quantum security margin against Grover's algorithm, encrypted pastes resist *"Harvest Now, Decrypt Later"* attacks—100% native Web Crypto compatible across all desktop and mobile browsers without WebAssembly.
+- **Strictly Ephemeral (1 Minute to 30 Days Max)**: Every paste requires a bounded expiration (presets or custom duration, strictly capped at 30 days on both client and server—no "Never" option).
 - **Authenticated Deletion**: Every paste generates a 256-bit random deletion token shown once to the creator. Only its SHA-256 hash is stored server-side and verified in constant time.
-- **Atomic Burn-After-Reading**: One-time pastes require explicit user confirmation before reveal (preventing link previews or prefetchers from burning them) and use atomic SQL updates so concurrent requests cannot double-read.
-- **Automatic Expiration & Purge**: Pastes expire by time or read count and are purged opportunistically as well as via `flask cleanup-expired`.
-- **Self-Hosted UI & Client-Side Syntax Highlighting**: Zero third-party CDNs or trackers. Syntax highlighting runs locally in the browser using pure DOM nodes (never `innerHTML`) and works for both encrypted and public pastes.
+- **Configurable Read Limits & Atomic Burn-After-Reading**: Choose unlimited reads, burn-after-reading (1 view), or a custom read limit (2–10,000) with live read-counter banners (`Read X of Y`) and explicit confirmation before the final destructive read.
+- **Local SVG QR Code Sharing**: Generate a crisp QR code 100% locally in your browser (zero external requests) that updates live when toggling the `#password` URL fragment.
+- **Local File Download**: Export any decrypted paste directly to a local file with automatic extension matching its language.
+- **Privacy-First Markdown Rendering**: Pure-DOM Markdown preview (zero `innerHTML`) with instant Raw/Rendered toggle, strict link scheme allowlist (`https://`, `http://`, `mailto:`), and automatic blocking of external tracking images.
+- **Global Storage Quotas & Auto-Purge**: Configurable disk (`MAX_TOTAL_STORAGE_MB`) and paste-count (`MAX_PASTE_COUNT`) quotas protect against storage DoS, automatically purging expired pastes before returning HTTP `507`.
+- **Self-Hosted UI & Client-Side Syntax Highlighting**: Zero third-party CDNs or trackers. Syntax highlighting runs locally in the browser using pure DOM nodes for both encrypted and public pastes.
 - **Dark & Light Mode**: Automatic system theme detection with manual toggle.
 
 ## Security Hardening
@@ -77,6 +81,7 @@ By default Gunicorn prints access logs to stdout. To avoid logging client IPs or
 
 ```bash
 python -m unittest discover -s tests -v
+node tests/test_client_crypto.mjs
 ```
 
 ## Disclaimer

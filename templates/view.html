@@ -7,6 +7,8 @@
     id="paste-view"
     data-is-encrypted="{{ 'true' if is_encrypted else 'false' }}"
     data-will-burn="{{ 'true' if will_burn else 'false' }}"
+    data-max-reads="{{ max_reads if max_reads is not none else '' }}"
+    data-read-count="{{ read_count if read_count is not none else '' }}"
 >
     <div id="view-error" class="feedback is-hidden" role="alert"></div>
     <div id="view-error-actions" class="center-panel is-hidden">
@@ -15,10 +17,16 @@
 
     <div id="burn-gate" class="is-hidden">
         <div class="alert alert-warning">
-            <h3>Burn After Reading</h3>
+            <h3>
+                {% if max_reads and max_reads > 1 %}
+                Final Allowed Read ({{ read_count + 1 }} of {{ max_reads }})
+                {% else %}
+                Burn After Reading (1 of 1)
+                {% endif %}
+            </h3>
             <p>
                 This paste will be <strong>permanently destroyed on the server</strong> as soon as you reveal it.
-                Make sure you are ready to read or save it now.
+                Make sure you are ready to read or download it now.
             </p>
         </div>
         <div class="burn-actions">
@@ -36,9 +44,8 @@
         <p id="loading-text">Fetching paste data...</p>
     </div>
 
-    <div id="burned-banner" class="alert alert-warning is-hidden">
-        <strong>Destroyed:</strong> This paste has been permanently deleted from the server. If you close or refresh this tab, it cannot be recovered.
-    </div>
+    <div id="burned-banner" class="alert alert-warning is-hidden"></div>
+    <div id="reads-info-banner" class="alert alert-info is-hidden"></div>
 
     <div id="delete-panel" class="delete-panel is-hidden">
         <form id="delete-form" novalidate>
@@ -100,6 +107,8 @@
                 <span id="paste-reads-badge" class="badge is-hidden"></span>
             </div>
             <div class="view-toolbar-right">
+                <button type="button" id="toggle-markdown-btn" class="btn is-hidden">Raw Source</button>
+                <button type="button" id="download-btn" class="btn">Download</button>
                 <button type="button" id="copy-decrypted-btn" class="btn btn-primary">Copy Text</button>
                 <button type="button" id="delete-btn" class="btn btn-danger js-toggle-delete is-hidden">Delete</button>
             </div>

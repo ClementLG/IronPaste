@@ -13,7 +13,7 @@ from flask import Flask, Response, abort, jsonify, render_template, request
 from flask_limiter import Limiter
 from flask_limiter.util import get_remote_address
 from flask_talisman import Talisman
-from sqlalchemy import and_, delete, event, or_, update
+from sqlalchemy import and_, delete, event, func, inspect, or_, text, update
 from werkzeug.middleware.proxy_fix import ProxyFix
 
 from config import config_by_name
@@ -60,12 +60,25 @@ def is_valid_paste_id(paste_id: str) -> bool:
     return bool(PASTE_ID_PATTERN.match(paste_id))
 
 
+def _compute_asset_version(static_folder: str | None) -> str:
+    """Compute a short content hash of static assets for automatic cache busting."""
+    h = hashlib.sha256()
+    if static_folder and os.path.isdir(static_folder):
+        for root, _dirs, files in sorted(os.walk(static_folder)):
+            for fname in sorted(files):
+                fpath = os.path.join(root, fname)
+                try:
+                    with open(fpath, "rb") as f:
+                        h.update(f.read())
+                except OSError:
+                    continue
+    return h.hexdigest()[:10]
+
+
 def purge_expired_pastes() -> int:
     """Delete all pastes whose expiration time has passed."""
     now = utcnow_naive()
-    result = db.session.execute(
-        delete(Paste).where(Paste.expires_at.is_not(None), Paste.expires_at <= now)
-    )
+    result = db.session.execute(delete(Paste).where(Paste.expires_at <= now))
     db.session.commit()
     return result.rowcount or 0
 
@@ -152,6 +165,12 @@ def create_app(
     limiter = Limiter(key_func=get_remote_address, app=app)
     app.extensions["ironpaste_limiter"] = limiter
 
+    asset_version = _compute_asset_version(app.static_folder)
+
+    @app.context_processor
+    def inject_asset_version():
+        return {"asset_version": asset_version}
+
     # Enable SQLite WAL mode & busy timeout for file-backed SQLite databases
     if db_uri.startswith("sqlite:///") and db_uri != "sqlite:///:memory:":
         with app.app_context():
@@ -220,6 +239,41 @@ def create_app(
                 return paste_id
         raise RuntimeError("Failed to generate a unique paste ID.")
 
+    def get_storage_usage() -> tuple[int, int]:
+        """Return (paste_count, total_content_bytes)."""
+        count, total_bytes = db.session.execute(
+            db.select(func.count(Paste.id), func.coalesce(func.sum(Paste.content_size), 0))
+        ).one()
+        return int(count or 0), int(total_bytes or 0)
+
+    def check_storage_quota(incoming_bytes: int) -> bool:
+        """
+        Verify global storage and paste-count quotas.
+        Returns True if allowed, False if quota would be exceeded even after purging expired pastes.
+        """
+        max_storage_mb = app.config.get("MAX_TOTAL_STORAGE_MB", 0)
+        max_paste_count = app.config.get("MAX_PASTE_COUNT", 0)
+        if max_storage_mb <= 0 and max_paste_count <= 0:
+            return True
+
+        max_storage_bytes = max_storage_mb * 1024 * 1024 if max_storage_mb > 0 else 0
+
+        def _exceeds(count: int, total_bytes: int) -> bool:
+            if max_paste_count > 0 and count >= max_paste_count:
+                return True
+            if max_storage_bytes > 0 and (total_bytes + incoming_bytes) > max_storage_bytes:
+                return True
+            return False
+
+        count, total_bytes = get_storage_usage()
+        if not _exceeds(count, total_bytes):
+            return True
+
+        # Quota pressure: purge all expired pastes immediately and re-check once
+        purge_expired_pastes()
+        count, total_bytes = get_storage_usage()
+        return not _exceeds(count, total_bytes)
+
     # --- Utility & Page Routes ---
 
     @app.route("/")
@@ -227,9 +281,10 @@ def create_app(
         """Serves the main page for creating a new paste."""
         return render_template(
             "index.html",
-            random_password_length=app.config.get("RANDOM_PASSWORD_LENGTH", 24),
+            random_password_length=app.config.get("RANDOM_PASSWORD_LENGTH", 43),
             max_paste_size=app.config.get("MAX_PASTE_SIZE_BYTES", 1024 * 1024),
-            allow_never_expire=app.config.get("ALLOW_NEVER_EXPIRE", True),
+            min_expiration_seconds=app.config.get("MIN_EXPIRATION_SECONDS", 60),
+            max_expiration_seconds=app.config.get("MAX_EXPIRATION_SECONDS", 30 * 24 * 3600),
         )
 
     @app.route("/about")
@@ -307,25 +362,43 @@ def create_app(
                     400,
                 )
 
-        # Validate expiration
+        # Validate expiration (strictly required: 1 minute min, 30 days / 1 month max)
         expires_in = data.get("expiration")
-        expires_at = None
-        if expires_in is None:
-            if not app.config.get("ALLOW_NEVER_EXPIRE", True):
-                return jsonify({"error": "Expiration is required."}), 400
-        else:
-            if isinstance(expires_in, bool) or not isinstance(expires_in, int):
-                return jsonify({"error": "Expiration must be an integer number of seconds."}), 400
-            min_exp = app.config["MIN_EXPIRATION_SECONDS"]
-            max_exp = app.config["MAX_EXPIRATION_SECONDS"]
-            if expires_in < min_exp or expires_in > max_exp:
-                return (
-                    jsonify(
-                        {"error": f"Expiration must be between {min_exp} and {max_exp} seconds."}
-                    ),
-                    400,
-                )
-            expires_at = utcnow_naive() + timedelta(seconds=expires_in)
+        if expires_in is None or isinstance(expires_in, bool) or not isinstance(expires_in, int):
+            return (
+                jsonify(
+                    {
+                        "error": (
+                            "Expiration is required and must be an integer number of seconds "
+                            f"between {app.config['MIN_EXPIRATION_SECONDS']} and "
+                            f"{app.config['MAX_EXPIRATION_SECONDS']}."
+                        )
+                    }
+                ),
+                400,
+            )
+
+        min_exp = app.config["MIN_EXPIRATION_SECONDS"]
+        max_exp = app.config["MAX_EXPIRATION_SECONDS"]
+        if expires_in < min_exp or expires_in > max_exp:
+            return (
+                jsonify(
+                    {
+                        "error": (
+                            f"Expiration must be between {min_exp} seconds (1 minute) "
+                            f"and {max_exp} seconds (30 days)."
+                        )
+                    }
+                ),
+                400,
+            )
+        expires_at = utcnow_naive() + timedelta(seconds=expires_in)
+
+        if not check_storage_quota(content_bytes):
+            return (
+                jsonify({"error": "Server storage quota reached. Please try again later."}),
+                507,
+            )
 
         delete_token = secrets.token_urlsafe(app.config.get("DELETE_TOKEN_BYTES", 32))
         paste_id = generate_id()
@@ -333,6 +406,7 @@ def create_app(
         new_paste = Paste(
             id=paste_id,
             content=content,
+            content_size=content_bytes,
             is_encrypted=is_encrypted,
             language=language,
             delete_token_hash=hash_delete_token(delete_token),
@@ -344,7 +418,17 @@ def create_app(
         db.session.add(new_paste)
         db.session.commit()
 
-        return jsonify({"id": new_paste.id, "delete_token": delete_token}), 201
+        return (
+            jsonify(
+                {
+                    "id": new_paste.id,
+                    "delete_token": delete_token,
+                    "max_reads": new_paste.max_reads,
+                    "expires_in": expires_in,
+                }
+            ),
+            201,
+        )
 
     @app.route("/<paste_id>")
     def view_paste_page(paste_id: str):
@@ -374,6 +458,8 @@ def create_app(
             paste_id=paste_id,
             is_encrypted=paste.is_encrypted,
             will_burn=will_burn,
+            max_reads=paste.max_reads,
+            read_count=paste.read_count,
             remaining_reads=remaining_reads,
         )
 
@@ -418,6 +504,8 @@ def create_app(
                         "is_encrypted": paste.is_encrypted,
                         "language": paste.language,
                         "burned": False,
+                        "max_reads": None,
+                        "read_count": None,
                         "remaining_reads": None,
                     }
                 ),
@@ -465,6 +553,8 @@ def create_app(
             "is_encrypted": paste.is_encrypted,
             "language": paste.language,
             "burned": burned,
+            "max_reads": paste.max_reads,
+            "read_count": paste.read_count,
             "remaining_reads": remaining_reads,
         }
 
@@ -556,8 +646,8 @@ def create_app(
 
     @app.cli.command("init-db")
     def init_db_command():
-        """Create the database tables."""
-        db.create_all()
+        """Create the database tables and ensure schema is up to date."""
+        ensure_schema()
         print("Initialized the database.")
 
     @app.cli.command("cleanup-expired")
@@ -569,9 +659,26 @@ def create_app(
     return app
 
 
+def ensure_schema() -> None:
+    """Create tables and apply lightweight additive schema upgrades on existing DBs."""
+    db.create_all()
+    inspector = inspect(db.engine)
+    if "pastes" not in inspector.get_table_names():
+        return
+    columns = {col["name"] for col in inspector.get_columns("pastes")}
+    if "content_size" not in columns:
+        with db.engine.begin() as conn:
+            conn.execute(
+                text("ALTER TABLE pastes ADD COLUMN content_size INTEGER NOT NULL DEFAULT 0")
+            )
+            conn.execute(
+                text("UPDATE pastes SET content_size = LENGTH(content) WHERE content_size = 0")
+            )
+
+
 app = create_app()
 
 if __name__ == "__main__":
     with app.app_context():
-        db.create_all()
+        ensure_schema()
     app.run()

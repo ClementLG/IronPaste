@@ -17,7 +17,7 @@ class Config:
     SQLALCHEMY_TRACK_MODIFICATIONS = False
 
     # Security & privacy defaults
-    RANDOM_PASSWORD_LENGTH = 24
+    RANDOM_PASSWORD_LENGTH = 43  # 43 base64url chars = 258 bits entropy (>= 128-bit post-quantum vs Grover)
     PASTE_ID_BYTES = 12  # 12 random bytes -> 16 URL-safe chars (96 bits entropy)
     DELETE_TOKEN_BYTES = 32  # 256 bits entropy
 
@@ -26,10 +26,13 @@ class Config:
     MAX_ENCRYPTED_PAYLOAD_BYTES = 3 * 1024 * 1024  # Accommodates JSON escaping + AES-GCM + Base64
     MAX_CONTENT_LENGTH = 4 * 1024 * 1024  # 4 MiB hard HTTP body limit
 
-    # Expiration limits
+    # Global storage quotas (anti-disk-exhaustion DoS; set to 0 to disable)
+    MAX_TOTAL_STORAGE_MB = int(os.environ.get("MAX_TOTAL_STORAGE_MB", "256"))
+    MAX_PASTE_COUNT = int(os.environ.get("MAX_PASTE_COUNT", "10000"))
+
+    # Expiration limits (strictly enforced: 1 minute min, 30 days / 1 month max — no eternal pastes)
     MIN_EXPIRATION_SECONDS = 60
-    MAX_EXPIRATION_SECONDS = 365 * 24 * 3600  # 1 year
-    ALLOW_NEVER_EXPIRE = _env_bool("ALLOW_NEVER_EXPIRE", True)
+    MAX_EXPIRATION_SECONDS = 30 * 24 * 3600  # 30 days (2,592,000 s)
     MAX_READS_LIMIT = 10000
 
     # Background / opportunistic expired paste cleanup
