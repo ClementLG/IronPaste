@@ -1,31 +1,49 @@
 // ironpaste/static/js/crypto.js
+// Client-side end-to-end encryption using Web Crypto API (AES-256-GCM + PBKDF2-SHA256).
 
-// This file handles client-side encryption and decryption using the Web Crypto API.
+const cryptoUtils = (() => {
+  const FORMAT_VERSION = 1;
+  const KDF_NAME = 'PBKDF2-SHA256';
+  const PBKDF2_ITERATIONS = 600000;
+  const MIN_PBKDF2_ITERATIONS = 100000;
+  const MAX_PBKDF2_ITERATIONS = 5000000;
+  const SALT_BYTES = 16;
+  const IV_BYTES = 12;
+  const CHUNK_SIZE = 0x8000; // 32 KiB chunks to prevent call stack overflow
 
-const cryptoUtils = {
-  // Converts a string to an ArrayBuffer.
-  // Converts a Uint8Array to a base64 string.
-  uint8ArrayToBase64(arr) {
-    return btoa(String.fromCharCode.apply(null, arr));
-  },
+  function ensureWebCrypto() {
+    if (!window.crypto || !window.crypto.subtle) {
+      throw new Error(
+        'Web Crypto API is unavailable. IronPaste requires a secure context (HTTPS or localhost).'
+      );
+    }
+  }
 
-  // Converts a base64 string to a Uint8Array.
-  base64ToUint8Array(b64) {
-    const byteString = atob(b64);
-    const bytes = new Uint8Array(byteString.length);
-    for (let i = 0; i < byteString.length; i++) {
-      bytes[i] = byteString.charCodeAt(i);
+  function uint8ArrayToBase64(bytes) {
+    const chunks = [];
+    for (let i = 0; i < bytes.length; i += CHUNK_SIZE) {
+      const sub = bytes.subarray(i, i + CHUNK_SIZE);
+      chunks.push(String.fromCharCode.apply(null, sub));
+    }
+    return btoa(chunks.join(''));
+  }
+
+  function base64ToUint8Array(b64) {
+    const binary = atob(b64);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) {
+      bytes[i] = binary.charCodeAt(i);
     }
     return bytes;
-  },
+  }
 
-  /**
-   * Derives a cryptographic key from a password using PBKDF2.
-   * @param {string} password The user-provided password.
-   * @param {Uint8Array} salt A random salt.
-   * @returns {Promise<CryptoKey>} A key suitable for AES-GCM.
-   */
-  async getKey(password, salt) {
+  function buildAad(version, kdf, iterations, saltB64) {
+    const enc = new TextEncoder();
+    return enc.encode(`ironpaste|v=${version}|kdf=${kdf}|iter=${iterations}|salt=${saltB64}`);
+  }
+
+  async function deriveKey(password, salt, iterations) {
+    ensureWebCrypto();
     const enc = new TextEncoder();
     const keyMaterial = await window.crypto.subtle.importKey(
       'raw',
@@ -37,71 +55,139 @@ const cryptoUtils = {
     return window.crypto.subtle.deriveKey(
       {
         name: 'PBKDF2',
-        salt: salt,
-        iterations: 250000,
+        salt,
+        iterations,
         hash: 'SHA-256',
       },
       keyMaterial,
       { name: 'AES-GCM', length: 256 },
-      true,
+      false, // non-extractable key
       ['encrypt', 'decrypt']
     );
-  },
+  }
 
   /**
-   * Encrypts a given plaintext string with a password.
-   * @param {string} plaintext The text to encrypt.
-   * @param {string} password The password to use for encryption.
-   * @returns {Promise<string>} A base64-encoded string containing salt, IV, and ciphertext.
+   * Encrypts text + language metadata into a versioned authenticated JSON envelope.
    */
-  async encrypt(plaintext, password) {
+  async function encryptPayload(text, language, password) {
+    ensureWebCrypto();
     const enc = new TextEncoder();
-    const salt = window.crypto.getRandomValues(new Uint8Array(16));
-    const iv = window.crypto.getRandomValues(new Uint8Array(12));
-    const key = await this.getKey(password, salt);
+    const salt = window.crypto.getRandomValues(new Uint8Array(SALT_BYTES));
+    const iv = window.crypto.getRandomValues(new Uint8Array(IV_BYTES));
+    const saltB64 = uint8ArrayToBase64(salt);
+    const ivB64 = uint8ArrayToBase64(iv);
 
-    const encryptedContent = await window.crypto.subtle.encrypt(
-      { name: 'AES-GCM', iv: iv },
+    const key = await deriveKey(password, salt, PBKDF2_ITERATIONS);
+    const aad = buildAad(FORMAT_VERSION, KDF_NAME, PBKDF2_ITERATIONS, saltB64);
+
+    const innerJson = JSON.stringify({
+      text,
+      language: language || 'text',
+    });
+
+    const ciphertextBuf = await window.crypto.subtle.encrypt(
+      {
+        name: 'AES-GCM',
+        iv,
+        additionalData: aad,
+      },
       key,
-      enc.encode(plaintext)
+      enc.encode(innerJson)
     );
 
-    const encryptedBytes = new Uint8Array(encryptedContent);
-    const fullMessage = new Uint8Array(salt.length + iv.length + encryptedBytes.length);
-    fullMessage.set(salt);
-    fullMessage.set(iv, salt.length);
-    fullMessage.set(encryptedBytes, salt.length + iv.length);
-    
-    return this.uint8ArrayToBase64(fullMessage);
-  },
+    return JSON.stringify({
+      v: FORMAT_VERSION,
+      kdf: KDF_NAME,
+      iter: PBKDF2_ITERATIONS,
+      salt: saltB64,
+      iv: ivB64,
+      ct: uint8ArrayToBase64(new Uint8Array(ciphertextBuf)),
+    });
+  }
 
   /**
-   * Decrypts a cyphertext using a password.
-   * @param {string} encryptedB64 The base64-encoded encrypted data.
-   * @param {string} password The password for decryption.
-   * @returns {Promise<string|null>} The decrypted plaintext, or null if decryption fails.
+   * Decrypts a versioned JSON envelope and returns { text, language } or null on failure.
    */
-  async decrypt(encryptedB64, password) {
+  async function decryptPayload(envelopeStr, password) {
     try {
-      const fullMessage = this.base64ToUint8Array(encryptedB64);
-      
-      const salt = fullMessage.slice(0, 16);
-      const iv = fullMessage.slice(16, 28);
-      const data = fullMessage.slice(28);
+      ensureWebCrypto();
+      const envelope = JSON.parse(envelopeStr);
+      if (
+        !envelope ||
+        envelope.v !== FORMAT_VERSION ||
+        envelope.kdf !== KDF_NAME ||
+        typeof envelope.iter !== 'number' ||
+        !Number.isInteger(envelope.iter) ||
+        envelope.iter < MIN_PBKDF2_ITERATIONS ||
+        envelope.iter > MAX_PBKDF2_ITERATIONS ||
+        typeof envelope.salt !== 'string' ||
+        typeof envelope.iv !== 'string' ||
+        typeof envelope.ct !== 'string'
+      ) {
+        return null;
+      }
 
-      const key = await this.getKey(password, new Uint8Array(salt));
+      const salt = base64ToUint8Array(envelope.salt);
+      const iv = base64ToUint8Array(envelope.iv);
+      const ciphertext = base64ToUint8Array(envelope.ct);
 
-      const decryptedContent = await window.crypto.subtle.decrypt(
-        { name: 'AES-GCM', iv: new Uint8Array(iv) },
+      if (salt.length !== SALT_BYTES || iv.length !== IV_BYTES || ciphertext.length < 16) {
+        return null;
+      }
+
+      const key = await deriveKey(password, salt, envelope.iter);
+      const aad = buildAad(envelope.v, envelope.kdf, envelope.iter, envelope.salt);
+
+      const plaintextBuf = await window.crypto.subtle.decrypt(
+        {
+          name: 'AES-GCM',
+          iv,
+          additionalData: aad,
+        },
         key,
-        data
+        ciphertext
       );
 
       const dec = new TextDecoder();
-      return dec.decode(decryptedContent);
-    } catch (e) {
-      console.error("Decryption failed:", e);
+      const parsed = JSON.parse(dec.decode(plaintextBuf));
+      if (!parsed || typeof parsed.text !== 'string') {
+        return null;
+      }
+      return {
+        text: parsed.text,
+        language: typeof parsed.language === 'string' ? parsed.language : 'text',
+      };
+    } catch (_err) {
       return null;
     }
-  },
-};
+  }
+
+  /**
+   * Generates a cryptographically strong, unbiased random password using rejection sampling.
+   */
+  function generatePassword(length = 24) {
+    const charset = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_';
+    // charset.length is 64 (power of two), zero modulo bias with 0x3f mask,
+    // still use rejection sampling for generality if charset changes.
+    const maxUnbiased = Math.floor(256 / charset.length) * charset.length;
+    const result = [];
+    const buf = new Uint8Array(length * 2);
+
+    while (result.length < length) {
+      window.crypto.getRandomValues(buf);
+      for (let i = 0; i < buf.length && result.length < length; i++) {
+        if (buf[i] < maxUnbiased) {
+          result.push(charset[buf[i] % charset.length]);
+        }
+      }
+    }
+    return result.join('');
+  }
+
+  return {
+    encryptPayload,
+    decryptPayload,
+    generatePassword,
+    ensureWebCrypto,
+  };
+})();

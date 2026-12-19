@@ -3,39 +3,68 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>IronPaste - Secure Pastebin</title>
-    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/bulma/1.0.4/css/bulma.min.css">
+    <meta name="referrer" content="no-referrer">
+    <meta name="robots" content="noindex, nofollow">
+    <title>{% block title %}IronPaste - Zero-Knowledge Pastebin{% endblock %}</title>
+    <script src="{{ url_for('static', filename='js/theme.js') }}"></script>
     <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}">
     <link rel="icon" href="{{ url_for('static', filename='favicon.svg') }}" type="image/svg+xml">
-    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.0.0-beta3/css/all.min.css">
 </head>
-<body data-paste-id="{{ paste_id or '' }}" data-random-password-length="{{ random_password_length or 15 }}">
+<body
+    data-paste-id="{{ paste_id or '' }}"
+    data-random-password-length="{{ random_password_length or 24 }}"
+    data-max-paste-size="{{ max_paste_size or 1048576 }}"
+>
     <main>
-        <div class="container">
-            <header class="has-text-centered mb-5">
-                <h1 class="title"><a href="/">IronPaste</a></h1>
-                <p class="subtitle">Zero-Knowledge Pastebin</p>
+        <div class="app-card">
+            <header class="app-header">
+                <div class="brand">
+                    <svg class="brand-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path>
+                        <rect x="9" y="10" width="6" height="5" rx="1"></rect>
+                        <path d="M10 10V8a2 2 0 1 1 4 0v2"></path>
+                    </svg>
+                    <div>
+                        <h1 class="brand-title"><a href="{{ url_for('index') }}">IronPaste</a></h1>
+                        <p class="brand-subtitle">Zero-Knowledge Encrypted Pastebin</p>
+                    </div>
+                </div>
+                <div class="header-actions">
+                    <a href="{{ url_for('about') }}" class="btn btn-ghost">About</a>
+                    <button type="button" id="theme-toggle-btn" class="btn btn-icon" aria-label="Toggle theme">
+                        <svg class="svg-icon icon-sun" viewBox="0 0 24 24" aria-hidden="true">
+                            <circle cx="12" cy="12" r="5"></circle>
+                            <line x1="12" y1="1" x2="12" y2="3"></line>
+                            <line x1="12" y1="21" x2="12" y2="23"></line>
+                            <line x1="4.22" y1="4.22" x2="5.64" y2="5.64"></line>
+                            <line x1="18.36" y1="18.36" x2="19.78" y2="19.78"></line>
+                            <line x1="1" y1="12" x2="3" y2="12"></line>
+                            <line x1="21" y1="12" x2="23" y2="12"></line>
+                            <line x1="4.22" y1="19.78" x2="5.64" y2="18.36"></line>
+                            <line x1="18.36" y1="5.64" x2="19.78" y2="4.22"></line>
+                        </svg>
+                        <svg class="svg-icon icon-moon" viewBox="0 0 24 24" aria-hidden="true">
+                            <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"></path>
+                        </svg>
+                    </button>
+                </div>
             </header>
+
             {% block content %}{% endblock %}
         </div>
     </main>
-    <footer class="footer">
-        <div class="content has-text-centered">
-            <p>All encryption is done in your browser. The server never sees your secrets.</p>
-            <p>The service operator is not responsible for user-submitted content. See <a href="/about">about page</a> for details.</p>
-            <p>
-                <a href="https://github.com/ClementLG/IronPaste" target="_blank" rel="noopener noreferrer" class="icon is-large" aria-label="GitHub Repository">
-                    <i class="fab fa-github fa-2x"></i>
-                </a>
-                <a href="/about" target="_blank" rel="noopener noreferrer" class="icon is-large" aria-label="About this project">
-                    <i class="fas fa-info-circle fa-2x"></i>
-                </a>
-            </p>
+
+    <footer class="app-footer">
+        <p>End-to-end encrypted in your browser (AES-256-GCM / PBKDF2-SHA256). Zero third-party trackers.</p>
+        <p>The service operator cannot read encrypted pastes and is not responsible for user-submitted content.</p>
+        <div class="footer-links">
+            <a href="{{ url_for('about') }}">Security &amp; About</a>
+            <a href="https://github.com/ClementLG/IronPaste" target="_blank" rel="noopener noreferrer">GitHub</a>
         </div>
     </footer>
 
-    <script src="{{ url_for('static', filename='js/theme.js') }}"></script>
     <script src="{{ url_for('static', filename='js/crypto.js') }}"></script>
+    <script src="{{ url_for('static', filename='js/highlight.js') }}"></script>
     <script src="{{ url_for('static', filename='js/main.js') }}"></script>
 </body>
 </html>

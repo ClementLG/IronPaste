@@ -1,20 +1,32 @@
 {% extends "layout.html" %}
 
+{% block title %}About - IronPaste{% endblock %}
+
 {% block content %}
-<div class="content">
-    <h2 class="title is-2">About IronPaste</h2>
-    <p>IronPaste is a secure, zero-knowledge pastebin. This means that all encryption and decryption of your pastes happens directly in your browser. The server only stores the encrypted data and has no way of knowing what the original content is. Your secrets are safe with IronPaste.</p>
+<div class="prose">
+    <h2>About IronPaste</h2>
+    <p>
+        IronPaste is a hardened, zero-knowledge pastebin built for confidentiality.
+        All encryption, decryption, and syntax highlighting happen strictly inside your browser—the server never sees your plaintext, password, or chosen language on encrypted pastes.
+    </p>
 
-    <h3 class="title is-3">How it works</h3>
-    <p>When you create a paste, the content is encrypted using AES-256. The encryption key is generated in your browser and is included in the URL you get, but after a '#' symbol. This part of the URL, called the 'fragment', is never sent to the server. This ensures that only people with the full URL can decrypt and view the paste.</p>
-
-    <h3 class="title is-3">Features</h3>
+    <h3>Security Architecture</h3>
     <ul>
-        <li><strong>End-to-End Encryption:</strong> Your data is encrypted and decrypted in your browser.</li>
-        <li><strong>Self-Destructing Pastes:</strong> Set an expiration time or a maximum number of reads for your pastes.</li>
-        <li><strong>Syntax Highlighting:</strong> Automatic language detection and syntax highlighting for code snippets.</li>
+        <li><strong>Authenticated Encryption (AES-256-GCM):</strong> Payloads (both text and syntax language) are encrypted locally with the browser's Web Crypto API using a random 96-bit IV and Authenticated Associated Data (AAD) binding the envelope header.</li>
+        <li><strong>Key Derivation (PBKDF2-SHA256):</strong> Keys are derived from your password using 600,000 iterations with a random 128-bit salt and marked non-extractable.</li>
+        <li><strong>URL Fragment Privacy:</strong> If you opt to include the password in the link, it is placed after <code>#</code> (URL fragment), which browsers never send to the server, and is automatically stripped from the address bar after decryption.</li>
+        <li><strong>Authenticated Deletion:</strong> Every paste gets a 256-bit random deletion token shown once to the creator; the server stores only its SHA-256 hash and verifies it in constant time.</li>
+        <li><strong>Atomic Burn-After-Reading:</strong> One-time pastes require explicit user confirmation before reveal and are atomically destroyed on the server to prevent double-reads or bot previews from burning them.</li>
+        <li><strong>Zero Third-Party Requests:</strong> All CSS, JavaScript, and syntax highlighting are self-hosted locally under a strict <code>default-src 'none'</code> / <code>script-src 'self'</code> Content Security Policy with <code>Referrer-Policy: no-referrer</code> and <code>Cache-Control: no-store</code>.</li>
     </ul>
-    <h3 class="title is-3">Disclaimer of Liability</h3>
-    <p>The operator of this service is not responsible for the content of any paste created by users. The responsibility for the content lies solely with the user who created the paste. Users of this service agree not to submit any content that is illegal, defamatory, or malicious.</p>
+
+    <h3>Disclaimer</h3>
+    <p>
+        The operator of this service has no technical ability to inspect encrypted pastes and assumes no responsibility for user-submitted content. Users are solely responsible for ensuring their use complies with applicable laws.
+    </p>
+
+    <div class="mt-4">
+        <a href="{{ url_for('index') }}" class="btn btn-primary">Create a new paste</a>
+    </div>
 </div>
 {% endblock %}

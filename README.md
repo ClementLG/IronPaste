@@ -12,65 +12,77 @@
   </a>
 </p>
 
-<p align="center">
-  <a href="https://www.buymeacoffee.com/clementlg">
-    <img src="https://www.buymeacoffee.com/assets/img/custom_images/orange_img.png" alt="Buy Me A Coffee">
-  </a>
-</p>
+IronPaste is a hardened, zero-knowledge web application for sharing text and code. Encryption, decryption, and syntax highlighting happen exclusively inside the user's browser, with zero external CDN dependencies.
 
-IronPaste is a simple, secure, and privacy-focused web application for sharing text and code, often known as a "pastebin." It is designed with a strong emphasis on data security and privacy through robust client-side end-to-end encryption.
+## Features
 
-## ✨ Features
+- **Client-Side End-to-End Encryption**: Pastes (text **and** language choice) are encrypted in the browser with **AES-256-GCM** using keys derived via **PBKDF2-SHA256 (600,000 iterations)** and bound to the versioned envelope header with Authenticated Associated Data (AAD).
+- **Authenticated Deletion**: Every paste generates a 256-bit random deletion token shown once to the creator. Only its SHA-256 hash is stored server-side and verified in constant time.
+- **Atomic Burn-After-Reading**: One-time pastes require explicit user confirmation before reveal (preventing link previews or prefetchers from burning them) and use atomic SQL updates so concurrent requests cannot double-read.
+- **Automatic Expiration & Purge**: Pastes expire by time or read count and are purged opportunistically as well as via `flask cleanup-expired`.
+- **Self-Hosted UI & Client-Side Syntax Highlighting**: Zero third-party CDNs or trackers. Syntax highlighting runs locally in the browser using pure DOM nodes (never `innerHTML`) and works for both encrypted and public pastes.
+- **Dark & Light Mode**: Automatic system theme detection with manual toggle.
 
-IronPaste allows you to create "pastes"—pieces of text or code—that can be shared via a unique URL. Here are some of its key features:
+## Security Hardening
 
--   **Client-Side Encryption**: Your pastes can be encrypted directly in your browser before being sent to the server. The server only stores the encrypted data, meaning no one can read the content without the password.
--   **Automatic Expiration**: Pastes can be configured to expire after a specific time or a certain number of reads, ensuring your data doesn't remain accessible forever.
--   **Syntax Highlighting**: Code pastes are automatically highlighted for improved readability, making it easier to share and review code.
--   **Simple API**: A straightforward RESTful API is available for creating and retrieving pastes programmatically.
--   **Dark Mode**: A sleek, modern dark mode is available to reduce eye strain and improve user experience.
+- **Strict Content Security Policy**: `default-src 'none'`, `script-src 'self'`, `style-src 'self'`, `frame-ancestors 'none'`, `base-uri 'none'`, `object-src 'none'`.
+- **Privacy Headers**: `Referrer-Policy: no-referrer`, `Cache-Control: no-store`, `X-Robots-Tag: noindex, nofollow, noarchive`, `Cross-Origin-Opener-Policy: same-origin`, `Cross-Origin-Resource-Policy: same-origin`, plus `/robots.txt` disallowing crawling.
+- **URL Fragment Hygiene**: Optional password fragments (`#...`) are URI-encoded cleanly and stripped from the browser URL bar via `history.replaceState` after decryption.
+- **Abuse Protection**: Built-in `Flask-Limiter` rate limiting, strict JSON schema validation, and `MAX_CONTENT_LENGTH` request size enforcement.
+- **Hardened Container**: Non-root container user, read-only root filesystem, dropped Linux capabilities (`cap_drop: [ALL]`), `no-new-privileges`, and `.dockerignore`.
 
-## 🛡️ Security
+## Quick Start with Docker
 
-Security is a core principle of IronPaste. Here are the primary security measures implemented:
+1. **Clone the repository:**
+   ```bash
+   git clone https://github.com/ClementLG/IronPaste.git
+   cd IronPaste
+   ```
 
--   **End-to-End Encryption**: Encryption is performed in the user's browser using the **Web Crypto API (AES-256-GCM)**. The encryption key is derived from the user's password (using **PBKDF2 with 250,000 iterations**) and is never transmitted to the server.
--   **Content Security Policy (CSP)**: A strict CSP is enforced to mitigate cross-site scripting (XSS) attacks.
--   **HTML Sanitization**: All HTML content generated (e.g., for syntax highlighting) is sanitized to prevent XSS attacks.
+2. **Create `.env` from `.env.example`:**
+   ```bash
+   cp .env.example .env
+   ```
+   Generate a strong `SECRET_KEY` (at least 32 characters):
+   ```bash
+   python3 -c "import secrets; print(secrets.token_urlsafe(48))"
+   ```
+   > **Note:** Web Crypto API requires HTTPS (or `localhost`). In production, deploy behind a TLS-terminating reverse proxy (Caddy, Nginx, Traefik) with `TRUSTED_PROXY_COUNT=1` and `FORCE_HTTPS=true`. For local HTTP testing on `localhost`, set `FORCE_HTTPS=false`.
 
-## 📜 Disclaimer
+3. **Launch:**
+   ```bash
+   docker compose up -d --build
+   ```
+   The application listens on `http://127.0.0.1:5005`.
 
-Anyone who chooses to host an instance of IronPaste is solely responsible for the content uploaded by users. Due to the end-to-end encryption for protected pastes, the server administrator has no technical ability to access or moderate the encrypted content. The developers of IronPaste assume no liability for any content posted on third-party instances. It is the responsibility of the instance administrator to manage their service in accordance with local laws.
+### Privacy Tip for Production Logs
 
-##  Installation with Docker
+By default Gunicorn prints access logs to stdout. To avoid logging client IPs or paste IDs in production, override the command with `--access-logfile /dev/null` and disable access logs in your reverse proxy for paste routes.
 
-1.  **Clone the repository:**
-    ```bash
-    git clone https://github.com/ClementLG/IronPaste.git
-    cd IronPaste
-    ```
+## API Overview
 
-2.  **Configure environment variables:**
-    Create a `.env` file in the project's root directory. For a production environment, set the following variables:
-    ```
-    FLASK_CONFIG=production
-    SECRET_KEY=a_very_long_and_random_secret_key
-    ```
+| Method | Endpoint | Description |
+| :--- | :--- | :--- |
+| `POST` | `/api/pastes` (alias: `/create`) | Create a paste. Returns `201` with `{"id", "delete_token"}`. |
+| `POST` | `/api/pastes/<paste_id>/read` | Atomically read a paste (increments/burns if `maxReads` is set). |
+| `DELETE` | `/api/pastes/<paste_id>` (alias: `/api/delete/<paste_id>`) | Delete a paste. Requires header `X-Delete-Token: <token>` (or JSON `{"delete_token": "..."}`). |
+| `GET` | `/health` | Health check endpoint returning `{"status": "ok"}`. |
 
-3.  **Launch the application:**
-    ```bash
-    docker-compose up -d
-    ```
-    The application will be accessible at `http://localhost:5000`.
+## CLI Commands
 
-### ⚙️ Configuration Variables
+- `flask init-db` — Create database tables.
+- `flask cleanup-expired` — Immediately purge all expired pastes (can be scheduled via cron).
 
-The application's behavior is controlled by the following environment variables, which are defined in `config.py`:
+## Running Tests
 
--   `FLASK_CONFIG`: The configuration profile to use (`development` or `production`). When using Docker, it is recommended to set this to `production`.
--   `SECRET_KEY`: A secret key used by Flask for signing sessions and other security-related data. **It is crucial to set a long, random, and secret key in production.**
--   `DATABASE_URL`: The connection string for the database. By default, a local SQLite database (`pastes.db`) is used. To use another database like PostgreSQL or MySQL, you must set this variable and install the appropriate driver in the `Dockerfile` and `requirements.txt`. - will be improved in future release
+```bash
+python -m unittest discover -s tests -v
+```
 
-## 📄 License
+## Disclaimer
 
-This project is licensed under the GPLv3 License. See the [LICENSE](LICENSE) file for more details.
+Anyone hosting an instance of IronPaste is responsible for operating it in compliance with applicable laws. Because encrypted pastes are end-to-end encrypted in the browser, the server operator has no technical ability to inspect their content.
+
+## License
+
+This project is licensed under the GPLv3 License. See [LICENSE](LICENSE) for details.

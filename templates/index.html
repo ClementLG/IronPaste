@@ -1,116 +1,149 @@
 {% extends "layout.html" %}
+
 {% block content %}
 <div class="paste-form">
-    <div class="field">
-        <div class="control">
-            <textarea id="content-input" class="textarea" placeholder="Paste your text, code, or logs here..."></textarea>
+    <form id="create-form" novalidate>
+        <div id="create-error" class="feedback is-hidden" role="alert"></div>
+
+        <div class="field">
+            <div class="field-header">
+                <label for="content-input" class="label">Paste content</label>
+                <span id="size-counter" class="size-counter">0.0 / {{ (max_paste_size // 1024) }} KiB</span>
+            </div>
+            <textarea
+                id="content-input"
+                class="textarea"
+                placeholder="Paste your text, code, or logs here..."
+                spellcheck="false"
+                required
+            ></textarea>
         </div>
-    </div>
-    
-    <div class="columns is-variable is-2">
-        <div class="column">
+
+        <div class="options-grid">
             <div class="field">
-                <label for="expiration-select" class="label">Auto-delete after:</label>
-                <div class="control">
-                    <div class="select is-fullwidth">
-                        <select id="expiration-select">
-                            <option value="3600">1 Hour</option>
-                            <option value="86400">1 Day</option>
-                            <option value="604800">1 Week</option>
-                            <option value="2592000">1 Month</option>
-                            <option value="0">Never</option>
-                        </select>
-                    </div>
+                <label for="expiration-select" class="label">Auto-delete after</label>
+                <select id="expiration-select" class="select">
+                    <option value="3600">1 Hour</option>
+                    <option value="86400" selected>1 Day</option>
+                    <option value="604800">1 Week</option>
+                    <option value="2592000">1 Month</option>
+                    {% if allow_never_expire %}
+                    <option value="0">Never</option>
+                    {% endif %}
+                </select>
+            </div>
+
+            <div class="field">
+                <label for="language-select" class="label">Syntax highlighting</label>
+                <select id="language-select" class="select">
+                    <option value="text" selected>Plain Text</option>
+                    <option value="auto">Auto-detect</option>
+                    <option value="python">Python</option>
+                    <option value="javascript">JavaScript</option>
+                    <option value="typescript">TypeScript</option>
+                    <option value="html">HTML</option>
+                    <option value="css">CSS</option>
+                    <option value="json">JSON</option>
+                    <option value="bash">Bash / Shell</option>
+                    <option value="sql">SQL</option>
+                    <option value="c">C</option>
+                    <option value="cpp">C++</option>
+                    <option value="go">Go</option>
+                    <option value="rust">Rust</option>
+                    <option value="yaml">YAML</option>
+                    <option value="markdown">Markdown</option>
+                </select>
+            </div>
+
+            <div class="field">
+                <span class="label">Reading policy</span>
+                <label class="checkbox-label">
+                    <input type="checkbox" id="burn-after-reading-checkbox">
+                    <span>Burn after reading (1 view)</span>
+                </label>
+            </div>
+        </div>
+
+        <div class="password-row">
+            <div class="field">
+                <label for="password-input" class="label">Encryption password (recommended)</label>
+                <div class="input-group">
+                    <input
+                        type="password"
+                        id="password-input"
+                        class="input input-mono"
+                        placeholder="Leave blank for an unencrypted public paste"
+                        autocomplete="new-password"
+                    >
+                    <button
+                        type="button"
+                        id="toggle-password-visibility"
+                        class="btn btn-icon"
+                        aria-label="Show password"
+                    >
+                        <svg class="svg-icon icon-eye-open" viewBox="0 0 24 24" aria-hidden="true">
+                            <path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"></path>
+                            <circle cx="12" cy="12" r="3"></circle>
+                        </svg>
+                        <svg class="svg-icon icon-eye-closed is-hidden" viewBox="0 0 24 24" aria-hidden="true">
+                            <path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94"></path>
+                            <path d="M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19"></path>
+                            <line x1="1" y1="1" x2="23" y2="23"></line>
+                        </svg>
+                    </button>
+                    <button type="button" id="generate-password-btn" class="btn">Generate strong</button>
                 </div>
             </div>
         </div>
 
-        <div class="column">
-            <div class="field">
-                <label for="language-select" class="label">Language:</label>
-                <div class="control">
-                    <div class="select is-fullwidth">
-                        <select id="language-select">
-                            <option value="text" selected>Plain Text</option>
-                            <option value="auto">Auto-detect</option>
-                            <option value="python">Python</option>
-                            <option value="javascript">JavaScript</option>
-                            <option value="html">HTML</option>
-                            <option value="css">CSS</option>
-                        </select>
-                    </div>
-                </div>
-            </div>
+        <div id="no-password-warning" class="alert alert-warning is-hidden">
+            <strong>Unencrypted paste:</strong> Without a password, the server stores your content in plain text.
         </div>
-        
-        <div class="column">
-            <div class="field">
-                <label class="label">Deletion Condition:</label>
-                <div class="control">
-                    <label class="checkbox">
-                        <input type="checkbox" id="burn-after-reading-checkbox">
-                        Burn after reading
-                    </label>
-                </div>
-            </div>
-        </div>
-        
-        <div class="column is-half">
-            <div class="field">
-                <label for="password-input" class="label">Password (optional):</label>
-                <div class="field has-addons">
-                    <div class="control is-expanded">
-                        <input type="password" id="password-input" class="input" placeholder="Leave blank for a public paste">
-                    </div>
-                    <div class="control">
-                        <button class="button" id="toggle-password-visibility" aria-label="Toggle password visibility">
-                            <span class="icon is-small">
-                                <i class="fas fa-eye"></i>
-                            </span>
-                        </button>
-                    </div>
-                    <div class="control">
-                        <button id="generate-password-btn" class="button is-info">Generate</button>
-                    </div>
-                </div>
-            </div>
-        </div>
-    </div>
 
-    <div id="no-password-warning" class="notification is-warning is-light is-hidden">
-        <strong>Warning:</strong> You have not set a password. The content will be saved in plain text and will not be encrypted.
-    </div>
-
-    <div class="field">
-        <div class="control">
-            <button id="create-btn" class="button is-primary is-fullwidth">Create Paste</button>
-        </div>
-    </div>
+        <button type="submit" id="create-btn" class="btn btn-primary btn-full">Create Paste</button>
+    </form>
 </div>
 
-<div id="result" class="notification is-success is-light is-hidden">
-    <h3 class="title is-4">Paste Created!</h3>
-    <p>Share this URL. You can choose whether to include the password in the copied link.</p>
-    <div class="field">
-        <div class="control">
-            <input type="text" id="result-url" class="input" readonly>
+<div id="result" class="result-panel is-hidden">
+    <div class="alert alert-success">
+        <h3>Paste Created</h3>
+        <p>Share the link below. For encrypted pastes, send the password through a separate channel when possible.</p>
+    </div>
+
+    <div class="result-box">
+        <label for="result-url" class="label">Shareable URL</label>
+        <div class="input-group">
+            <input type="text" id="result-url" class="input input-mono" readonly>
+            <button type="button" id="copy-btn" class="btn btn-primary">Copy URL</button>
+        </div>
+
+        <div id="include-password-container" class="is-hidden mt-2">
+            <label class="checkbox-label">
+                <input type="checkbox" id="include-password-checkbox">
+                <span>Append password in URL fragment (<code>#...</code>)</span>
+            </label>
+            <p id="password-warning" class="help-text help-warning is-hidden">
+                The URL fragment is never sent to the server, but anyone who sees the full link (chat logs, browser history) can decrypt the paste.
+            </p>
         </div>
     </div>
-    
-    <div id="include-password-container" class="is-hidden mt-3">
-        <label class="checkbox">
-            <input type="checkbox" id="include-password-checkbox">
-            Include password in URL (less secure)
-        </label>
-        <p id="password-warning" class="help is-warning is-hidden">
-            Warning: Including the password in the URL is convenient but less secure. It may be stored in browser history or server logs.
+
+    <div class="result-box">
+        <label for="delete-token-value" class="label">Deletion Token (shown once)</label>
+        <div class="input-group">
+            <input type="text" id="delete-token-value" class="input input-mono" readonly>
+            <button type="button" id="copy-delete-token-btn" class="btn">Copy Token</button>
+        </div>
+        <p class="help-text">
+            Save this token if you want to delete the paste manually before expiration. It cannot be recovered.
         </p>
     </div>
-    
-    <div class="field mt-3">
-        <div class="control">
-            <button id="copy-btn" class="button is-info">Copy URL</button>
-        </div>
+
+    <div id="quick-delete-status" class="feedback is-hidden" role="status"></div>
+
+    <div class="result-actions">
+        <button type="button" id="new-paste-btn" class="btn">Create another paste</button>
+        <button type="button" id="quick-delete-btn" class="btn btn-danger">Delete this paste now</button>
     </div>
 </div>
 {% endblock %}

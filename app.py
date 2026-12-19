@@ -1,199 +1,577 @@
 # ironpaste/app.py
 
+import hashlib
+import hmac
 import os
-import string
+import re
 import secrets
+import threading
+import time
 from datetime import datetime, timedelta, timezone
-import bleach
-from flask import Flask, render_template, request, jsonify, abort
-from flask_talisman import Talisman
-from pygments import highlight
-from pygments.lexers import get_lexer_by_name, guess_lexer
-from pygments.formatters import HtmlFormatter
-from database import db, Paste, migrate
-from config import config_by_name
 
-def create_app(config_name='default'):
+from flask import Flask, Response, abort, jsonify, render_template, request
+from flask_limiter import Limiter
+from flask_limiter.util import get_remote_address
+from flask_talisman import Talisman
+from sqlalchemy import and_, delete, event, or_, update
+from werkzeug.middleware.proxy_fix import ProxyFix
+
+from config import config_by_name
+from database import Paste, db, migrate
+
+PASTE_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{8,32}$")
+
+ALLOWED_LANGUAGES = frozenset(
+    {
+        "text",
+        "auto",
+        "python",
+        "javascript",
+        "typescript",
+        "html",
+        "css",
+        "json",
+        "bash",
+        "sql",
+        "c",
+        "cpp",
+        "go",
+        "rust",
+        "yaml",
+        "markdown",
+    }
+)
+
+_cleanup_lock = threading.Lock()
+_last_cleanup_ts = 0.0
+
+
+def utcnow_naive() -> datetime:
+    """Return current UTC time as a naive datetime for consistent DB comparison."""
+    return datetime.now(timezone.utc).replace(tzinfo=None)
+
+
+def hash_delete_token(token: str) -> str:
+    """Compute SHA-256 hex digest of a deletion token."""
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+def is_valid_paste_id(paste_id: str) -> bool:
+    return bool(PASTE_ID_PATTERN.match(paste_id))
+
+
+def purge_expired_pastes() -> int:
+    """Delete all pastes whose expiration time has passed."""
+    now = utcnow_naive()
+    result = db.session.execute(
+        delete(Paste).where(Paste.expires_at.is_not(None), Paste.expires_at <= now)
+    )
+    db.session.commit()
+    return result.rowcount or 0
+
+
+def maybe_purge_expired_pastes(interval_seconds: int) -> None:
+    """Opportunistically purge expired pastes at most once per configured interval."""
+    global _last_cleanup_ts
+    if interval_seconds <= 0:
+        return
+    now_mono = time.monotonic()
+    if now_mono - _last_cleanup_ts < interval_seconds:
+        return
+    if not _cleanup_lock.acquire(blocking=False):
+        return
+    try:
+        now_mono = time.monotonic()
+        if now_mono - _last_cleanup_ts >= interval_seconds:
+            purge_expired_pastes()
+            _last_cleanup_ts = now_mono
+    except Exception:
+        db.session.rollback()
+    finally:
+        _cleanup_lock.release()
+
+
+def _wants_json_response() -> bool:
+    if request.path.startswith("/api/") or request.path == "/create":
+        return True
+    best = request.accept_mimetypes.best_match(["application/json", "text/html"])
+    return (
+        best == "application/json"
+        and request.accept_mimetypes[best] > request.accept_mimetypes["text/html"]
+    )
+
+
+def create_app(
+    config_name: str | None = None,
+    config_overrides: dict | None = None,
+) -> Flask:
     """Create and configure an instance of the Flask application."""
+    selected = config_name or os.getenv("FLASK_CONFIG") or "default"
+    if selected not in config_by_name:
+        raise ValueError(f"Unknown configuration name: {selected}")
+
+    cfg_cls = config_by_name[selected]
+
     app = Flask(__name__)
-    app.config.from_object(config_by_name[config_name])
-    
+    app.config.from_object(cfg_cls)
+
+    if selected == "production" and not app.config.get("SECRET_KEY"):
+        app.config["SECRET_KEY"] = os.environ.get("SECRET_KEY")
+
+    if config_overrides:
+        app.config.update(config_overrides)
+
+    if selected == "production":
+        secret = app.config.get("SECRET_KEY")
+        if not secret or len(secret) < 32:
+            raise ValueError(
+                "Production requires SECRET_KEY environment variable with at least 32 characters."
+            )
+
+    # Ensure instance folder exists for SQLite databases
+    db_uri = app.config.get("SQLALCHEMY_DATABASE_URI", "")
+    if db_uri.startswith("sqlite:///") and db_uri != "sqlite:///:memory:":
+        db_file = db_uri.replace("sqlite:///", "", 1)
+        db_dir = os.path.dirname(db_file)
+        if db_dir:
+            os.makedirs(db_dir, exist_ok=True)
+
+    # Configure ProxyFix when deployed behind a reverse proxy
+    proxy_count = app.config.get("TRUSTED_PROXY_COUNT", 0)
+    if proxy_count > 0:
+        app.wsgi_app = ProxyFix(
+            app.wsgi_app,
+            x_for=proxy_count,
+            x_proto=proxy_count,
+            x_host=proxy_count,
+            x_prefix=proxy_count,
+        )
+
     db.init_app(app)
     migrate.init_app(app, db)
+    limiter = Limiter(key_func=get_remote_address, app=app)
+    app.extensions["ironpaste_limiter"] = limiter
 
+    # Enable SQLite WAL mode & busy timeout for file-backed SQLite databases
+    if db_uri.startswith("sqlite:///") and db_uri != "sqlite:///:memory:":
+        with app.app_context():
+            @event.listens_for(db.engine, "connect")
+            def _set_sqlite_pragma(dbapi_connection, _connection_record):
+                cursor = dbapi_connection.cursor()
+                cursor.execute("PRAGMA journal_mode=WAL")
+                cursor.execute("PRAGMA busy_timeout=5000")
+                cursor.close()
+
+    # Strict self-hosted Content Security Policy (zero external origins)
     csp = {
-        'default-src': '\'self\'',
-        'style-src-elem': ['\'self\'', 'https://cdnjs.cloudflare.com'],
-        'font-src': ['\'self\'', 'https://cdnjs.cloudflare.com'],
-        'img-src': ['\'self\'', 'data:']
+        "default-src": "'none'",
+        "script-src": "'self'",
+        "style-src": "'self'",
+        "img-src": "'self' data:",
+        "font-src": "'self'",
+        "connect-src": "'self'",
+        "form-action": "'self'",
+        "frame-ancestors": "'none'",
+        "base-uri": "'none'",
+        "object-src": "'none'",
     }
-    Talisman(app, force_https=app.config.get('FORCE_HTTPS', True), content_security_policy=csp)
+
+    permissions_policy = {
+        "accelerometer": "()",
+        "camera": "()",
+        "geolocation": "()",
+        "gyroscope": "()",
+        "magnetometer": "()",
+        "microphone": "()",
+        "payment": "()",
+        "usb": "()",
+        "interest-cohort": "()",
+    }
+
+    talisman = Talisman(
+        app,
+        force_https=app.config.get("FORCE_HTTPS", False),
+        strict_transport_security=app.config.get("FORCE_HTTPS", False),
+        content_security_policy=csp,
+        referrer_policy="no-referrer",
+        permissions_policy=permissions_policy,
+        frame_options="DENY",
+        session_cookie_secure=app.config.get("FORCE_HTTPS", False),
+        session_cookie_http_only=True,
+        session_cookie_samesite="Strict",
+    )
+
+    @app.after_request
+    def add_privacy_headers(response: Response) -> Response:
+        response.headers.setdefault("Cross-Origin-Opener-Policy", "same-origin")
+        response.headers.setdefault("Cross-Origin-Resource-Policy", "same-origin")
+
+        if not request.path.startswith("/static/"):
+            response.headers["X-Robots-Tag"] = "noindex, nofollow, noarchive"
+            response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, private"
+            response.headers["Pragma"] = "no-cache"
+        return response
+
+    def generate_id() -> str:
+        nbytes = app.config.get("PASTE_ID_BYTES", 12)
+        for _ in range(10):
+            paste_id = secrets.token_urlsafe(nbytes)
+            if db.session.get(Paste, paste_id) is None:
+                return paste_id
+        raise RuntimeError("Failed to generate a unique paste ID.")
+
+    # --- Utility & Page Routes ---
+
+    @app.route("/")
+    def index():
+        """Serves the main page for creating a new paste."""
+        return render_template(
+            "index.html",
+            random_password_length=app.config.get("RANDOM_PASSWORD_LENGTH", 24),
+            max_paste_size=app.config.get("MAX_PASTE_SIZE_BYTES", 1024 * 1024),
+            allow_never_expire=app.config.get("ALLOW_NEVER_EXPIRE", True),
+        )
+
+    @app.route("/about")
+    def about():
+        """Serves the about page."""
+        return render_template("about.html")
+
+    @app.route("/robots.txt")
+    def robots_txt():
+        return Response("User-agent: *\nDisallow: /\n", mimetype="text/plain")
+
+    @app.route("/favicon.ico")
+    def favicon_ico():
+        return Response(status=204)
+
+    @app.route("/health")
+    @talisman(force_https=False)
+    def health():
+        return jsonify({"status": "ok"})
+
+    # --- API Routes ---
+
+    @app.route("/create", methods=["POST"])
+    @app.route("/api/pastes", methods=["POST"])
+    @limiter.limit(lambda: app.config.get("RATELIMIT_CREATE", "30 per hour;10 per minute"))
+    def create_paste():
+        """API endpoint to create a new paste."""
+        maybe_purge_expired_pastes(app.config.get("CLEANUP_INTERVAL_SECONDS", 300))
+
+        data = request.get_json(silent=True)
+        if not isinstance(data, dict):
+            return jsonify({"error": "Invalid JSON payload."}), 400
+
+        content = data.get("content")
+        if not isinstance(content, str) or not content.strip():
+            return jsonify({"error": "Content must be a non-empty string."}), 400
+
+        is_encrypted = data.get("isEncrypted", True)
+        if not isinstance(is_encrypted, bool):
+            return jsonify({"error": "isEncrypted must be a boolean."}), 400
+
+        # Validate size (allow extra overhead for encrypted base64 envelope)
+        content_bytes = len(content.encode("utf-8"))
+        max_bytes = (
+            app.config["MAX_ENCRYPTED_PAYLOAD_BYTES"]
+            if is_encrypted
+            else app.config["MAX_PASTE_SIZE_BYTES"]
+        )
+        if content_bytes > max_bytes:
+            return jsonify({"error": "Content exceeds maximum allowed size."}), 413
+
+        # Privacy: never persist language metadata for encrypted pastes
+        if is_encrypted:
+            language = None
+        else:
+            raw_lang = data.get("language", "text")
+            if not isinstance(raw_lang, str) or raw_lang not in ALLOWED_LANGUAGES:
+                return jsonify({"error": "Unsupported language selection."}), 400
+            language = raw_lang
+
+        # Validate maxReads
+        max_reads = data.get("maxReads")
+        if max_reads is not None:
+            if isinstance(max_reads, bool) or not isinstance(max_reads, int):
+                return jsonify({"error": "maxReads must be a positive integer."}), 400
+            if max_reads < 1 or max_reads > app.config["MAX_READS_LIMIT"]:
+                return (
+                    jsonify(
+                        {
+                            "error": (
+                                f"maxReads must be between 1 and {app.config['MAX_READS_LIMIT']}."
+                            )
+                        }
+                    ),
+                    400,
+                )
+
+        # Validate expiration
+        expires_in = data.get("expiration")
+        expires_at = None
+        if expires_in is None:
+            if not app.config.get("ALLOW_NEVER_EXPIRE", True):
+                return jsonify({"error": "Expiration is required."}), 400
+        else:
+            if isinstance(expires_in, bool) or not isinstance(expires_in, int):
+                return jsonify({"error": "Expiration must be an integer number of seconds."}), 400
+            min_exp = app.config["MIN_EXPIRATION_SECONDS"]
+            max_exp = app.config["MAX_EXPIRATION_SECONDS"]
+            if expires_in < min_exp or expires_in > max_exp:
+                return (
+                    jsonify(
+                        {"error": f"Expiration must be between {min_exp} and {max_exp} seconds."}
+                    ),
+                    400,
+                )
+            expires_at = utcnow_naive() + timedelta(seconds=expires_in)
+
+        delete_token = secrets.token_urlsafe(app.config.get("DELETE_TOKEN_BYTES", 32))
+        paste_id = generate_id()
+
+        new_paste = Paste(
+            id=paste_id,
+            content=content,
+            is_encrypted=is_encrypted,
+            language=language,
+            delete_token_hash=hash_delete_token(delete_token),
+            expires_at=expires_at,
+            max_reads=max_reads,
+            read_count=0,
+        )
+
+        db.session.add(new_paste)
+        db.session.commit()
+
+        return jsonify({"id": new_paste.id, "delete_token": delete_token}), 201
+
+    @app.route("/<paste_id>")
+    def view_paste_page(paste_id: str):
+        """Serves the paste viewing shell without consuming reads."""
+        if not is_valid_paste_id(paste_id):
+            abort(404)
+
+        paste = db.session.get(Paste, paste_id)
+        if paste is None:
+            abort(404)
+
+        now = utcnow_naive()
+        if (paste.expires_at is not None and paste.expires_at <= now) or (
+            paste.max_reads is not None and paste.read_count >= paste.max_reads
+        ):
+            db.session.execute(delete(Paste).where(Paste.id == paste_id))
+            db.session.commit()
+            abort(404)
+
+        will_burn = paste.max_reads is not None and (paste.read_count + 1 >= paste.max_reads)
+        remaining_reads = (
+            max(paste.max_reads - paste.read_count, 0) if paste.max_reads is not None else None
+        )
+
+        return render_template(
+            "view.html",
+            paste_id=paste_id,
+            is_encrypted=paste.is_encrypted,
+            will_burn=will_burn,
+            remaining_reads=remaining_reads,
+        )
+
+    @app.route("/api/pastes/<paste_id>/read", methods=["POST"])
+    @limiter.limit(lambda: app.config.get("RATELIMIT_READ", "120 per hour;30 per minute"))
+    def read_paste_data(paste_id: str):
+        """
+        Atomically fetch paste payload and enforce expiration / read-count limits.
+
+        Uses POST because reading can mutate state (increment read_count / burn paste),
+        preventing accidental burns from browser prefetching or proxy retries.
+        """
+        if not is_valid_paste_id(paste_id):
+            return jsonify({"error": "Paste not found or has expired."}), 404
+
+        maybe_purge_expired_pastes(app.config.get("CLEANUP_INTERVAL_SECONDS", 300))
+
+        now = utcnow_naive()
+
+        # Fast lock-free path for pastes without read limits (avoids unnecessary DB writes
+        # and prevents storing view-count metadata).
+        paste = db.session.get(Paste, paste_id)
+        if paste is None:
+            return jsonify({"error": "Paste not found or has expired."}), 404
+
+        if paste.expires_at is not None and paste.expires_at <= now:
+            db.session.execute(
+                delete(Paste).where(
+                    Paste.id == paste_id,
+                    Paste.expires_at.is_not(None),
+                    Paste.expires_at <= now,
+                )
+            )
+            db.session.commit()
+            return jsonify({"error": "Paste not found or has expired."}), 404
+
+        if paste.max_reads is None:
+            return (
+                jsonify(
+                    {
+                        "content": paste.content,
+                        "is_encrypted": paste.is_encrypted,
+                        "language": paste.language,
+                        "burned": False,
+                        "remaining_reads": None,
+                    }
+                ),
+                200,
+            )
+
+        # Limited-read / burn-after-reading path:
+        # Release any read snapshot first, then run an atomic conditional UPDATE so
+        # concurrent requests cannot read a paste more than `max_reads` times.
+        db.session.rollback()
+
+        res = db.session.execute(
+            update(Paste)
+            .where(
+                Paste.id == paste_id,
+                or_(Paste.expires_at.is_(None), Paste.expires_at > now),
+                Paste.read_count < Paste.max_reads,
+            )
+            .values(read_count=Paste.read_count + 1)
+        )
+
+        if res.rowcount == 0:
+            db.session.execute(
+                delete(Paste).where(
+                    Paste.id == paste_id,
+                    or_(
+                        and_(Paste.expires_at.is_not(None), Paste.expires_at <= now),
+                        and_(Paste.max_reads.is_not(None), Paste.read_count >= Paste.max_reads),
+                    ),
+                )
+            )
+            db.session.commit()
+            return jsonify({"error": "Paste not found or has expired."}), 404
+
+        paste = db.session.get(Paste, paste_id)
+        if paste is None:
+            db.session.rollback()
+            return jsonify({"error": "Paste not found or has expired."}), 404
+
+        burned = paste.read_count >= paste.max_reads
+        remaining_reads = max(paste.max_reads - paste.read_count, 0)
+
+        payload = {
+            "content": paste.content,
+            "is_encrypted": paste.is_encrypted,
+            "language": paste.language,
+            "burned": burned,
+            "remaining_reads": remaining_reads,
+        }
+
+        if burned:
+            db.session.execute(delete(Paste).where(Paste.id == paste_id))
+
+        db.session.commit()
+        return jsonify(payload), 200
+
+    @app.route("/api/delete/<paste_id>", methods=["DELETE"])
+    @app.route("/api/pastes/<paste_id>", methods=["DELETE"])
+    @limiter.limit(lambda: app.config.get("RATELIMIT_DELETE", "30 per hour;10 per minute"))
+    def delete_paste(paste_id: str):
+        """
+        Authenticated paste deletion requiring the creator's delete token.
+        Token must be provided via the `X-Delete-Token` header or JSON body `delete_token`.
+        """
+        if not is_valid_paste_id(paste_id):
+            return jsonify({"error": "Paste not found."}), 404
+
+        token = request.headers.get("X-Delete-Token")
+        if not token:
+            body = request.get_json(silent=True)
+            if isinstance(body, dict) and isinstance(body.get("delete_token"), str):
+                token = body["delete_token"]
+
+        if not token or not isinstance(token, str) or not token.strip():
+            return jsonify({"error": "Missing deletion token."}), 403
+
+        paste = db.session.get(Paste, paste_id)
+        if paste is None:
+            return jsonify({"error": "Paste not found."}), 404
+
+        candidate_hash = hash_delete_token(token.strip())
+        if not hmac.compare_digest(paste.delete_token_hash, candidate_hash):
+            return jsonify({"error": "Invalid deletion token."}), 403
+
+        db.session.execute(delete(Paste).where(Paste.id == paste_id))
+        db.session.commit()
+
+        return jsonify({"status": "success", "message": "Paste deleted successfully."}), 200
+
+    # --- Error Handlers ---
+
+    @app.errorhandler(400)
+    def bad_request_error(error):
+        if _wants_json_response():
+            return jsonify({"error": "Bad request."}), 400
+        return render_template("400.html"), 400
+
+    @app.errorhandler(403)
+    def forbidden_error(error):
+        if _wants_json_response():
+            return jsonify({"error": "Forbidden."}), 403
+        return render_template("400.html"), 403
+
+    @app.errorhandler(404)
+    def not_found_error(error):
+        if _wants_json_response():
+            return jsonify({"error": "Not found."}), 404
+        return render_template("404.html"), 404
+
+    @app.errorhandler(405)
+    def method_not_allowed_error(error):
+        if _wants_json_response():
+            return jsonify({"error": "Method not allowed."}), 405
+        return render_template("400.html"), 405
+
+    @app.errorhandler(413)
+    def payload_too_large_error(error):
+        if _wants_json_response():
+            return jsonify({"error": "Payload exceeds maximum allowed size."}), 413
+        return render_template("400.html"), 413
+
+    @app.errorhandler(429)
+    def rate_limit_error(error):
+        if _wants_json_response():
+            return jsonify({"error": "Too many requests. Please slow down."}), 429
+        return render_template("400.html"), 429
+
+    @app.errorhandler(500)
+    def internal_error(error):
+        db.session.rollback()
+        if _wants_json_response():
+            return jsonify({"error": "Internal server error."}), 500
+        return render_template("500.html"), 500
+
+    # --- CLI Commands ---
+
+    @app.cli.command("init-db")
+    def init_db_command():
+        """Create the database tables."""
+        db.create_all()
+        print("Initialized the database.")
+
+    @app.cli.command("cleanup-expired")
+    def cleanup_expired_command():
+        """Delete all expired pastes from the database."""
+        count = purge_expired_pastes()
+        print(f"Purged {count} expired paste(s).")
 
     return app
 
-app = create_app(os.getenv('FLASK_CONFIG') or 'default')
 
-def generate_id(length=8):
-    """Generates a random, unique alphanumeric ID for a paste."""
-    chars = string.ascii_lowercase + string.digits
-    while True:
-        paste_id = ''.join(secrets.choice(chars) for _ in range(length))
-        if not Paste.query.get(paste_id):
-            return paste_id
+app = create_app()
 
-@app.route('/')
-def index():
-    """Serves the main page for creating a new paste."""
-    return render_template('index.html', random_password_length=app.config.get('RANDOM_PASSWORD_LENGTH'))
-
-@app.route('/about')
-def about():
-    """Serves the about page."""
-    return render_template('about.html')
-
-@app.route('/create', methods=['POST'])
-def create_paste():
-    """API endpoint to create a new paste."""
-    data = request.get_json()
-    if not data or 'content' not in data:
-        abort(400, "Missing content.")
-
-    # Limit paste size to 1MB
-    if len(data['content'].encode('utf-8')) > 1 * 1024 * 1024:
-        abort(400, "Content exceeds maximum allowed size of 1MB.")
-
-    new_paste = Paste(id=generate_id())
-    new_paste.encrypted_content = data.get('content')
-    new_paste.is_encrypted = data.get('isEncrypted', False)
-    new_paste.language = data.get('language', 'auto')
-    new_paste.max_reads = data.get('maxReads')
-
-    expires_in_seconds = data.get('expiration')
-    if expires_in_seconds:
-        try:
-            expires_at_dt = datetime.now(timezone.utc) + timedelta(seconds=int(expires_in_seconds))
-            new_paste.expires_at = expires_at_dt
-        except (ValueError, TypeError):
-            abort(400, "Invalid expiration time.")
-            
-    db.session.add(new_paste)
-    db.session.commit()
-    
-    return jsonify({'id': new_paste.id})
-
-@app.route('/<paste_id>')
-def view_paste_page(paste_id):
-    """Serves the page to view a paste."""
-    paste = Paste.query.get(paste_id)
-    if not paste:
-        abort(404)
-    return render_template('view.html', paste_id=paste_id)
-
-@app.route('/api/get/<paste_id>')
-def get_paste_data(paste_id):
-    """API endpoint to fetch the raw paste data and apply expiration logic."""
-    paste = Paste.query.get_or_404(paste_id)
-
-    # 1. Check time-based expiration
-    if paste.expires_at and paste.expires_at.replace(tzinfo=timezone.utc) < datetime.now(timezone.utc):
-        db.session.delete(paste)
-        db.session.commit()
-        abort(404)
-    
-    # 2. Check read-based expiration
-    if paste.max_reads is not None and paste.read_count >= paste.max_reads:
-        db.session.delete(paste)
-        db.session.commit()
-        abort(404)
-
-    # If valid, prepare the content to be returned
-    # If the content is not encrypted, apply syntax highlighting if a language is selected
-    if not paste.is_encrypted and paste.language and paste.language != 'text':
-        try:
-            # Get the lexer, either by name or by guessing
-            if paste.language != 'auto':
-                try:
-                    lexer = get_lexer_by_name(paste.language)
-                except ValueError:
-                    lexer = guess_lexer(paste.encrypted_content)
-            else:
-                lexer = guess_lexer(paste.encrypted_content)
-            
-            formatter = HtmlFormatter(style='colorful', cssclass='syntax')
-            highlighted_content = highlight(paste.encrypted_content, lexer, formatter)
-            
-            # Sanitize the highlighted content
-            allowed_tags = ['div', 'span', 'pre']
-            allowed_attrs = {
-                '*': ['class'],
-                'span': ['style']
-            }
-            sanitized_content = bleach.clean(highlighted_content, tags=allowed_tags, attributes=allowed_attrs)
-            
-            content_to_return = {
-                'content': sanitized_content,
-                'is_encrypted': paste.is_encrypted,
-                'is_highlighted': True
-            }
-        except Exception:
-            # If highlighting fails, return the raw content
-            content_to_return = {
-                'content': paste.encrypted_content,
-                'is_encrypted': paste.is_encrypted,
-                'is_highlighted': False
-            }
-    else:
-        # If encrypted or no language is selected, return the raw content
-        content_to_return = {
-            'content': paste.encrypted_content,
-            'is_encrypted': paste.is_encrypted,
-            'is_highlighted': False
-        }
-
-    # 3. Increment read count or delete if it's the final read
-    if paste.max_reads is not None:
-        if paste.read_count + 1 >= paste.max_reads:
-            db.session.delete(paste)
-        else:
-            paste.read_count += 1
-    
-    db.session.commit()
-
-    return jsonify(content_to_return)
-
-@app.route('/api/delete/<paste_id>', methods=['DELETE'])
-def delete_paste(paste_id):
-    """API endpoint to delete a paste."""
-    paste = Paste.query.get_or_404(paste_id)
-    
-    db.session.delete(paste)
-    db.session.commit()
-    
-    return jsonify({'status': 'success', 'message': 'Paste deleted successfully.'})
-
-@app.errorhandler(400)
-def bad_request_error(error):
-    """Serves the 400 error page."""
-    return render_template('400.html'), 400
-
-@app.errorhandler(404)
-def not_found_error(error):
-    """Serves the 404 error page."""
-    return render_template('404.html'), 404
-
-@app.errorhandler(500)
-def internal_error(error):
-    """Serves the 500 error page."""
-    db.session.rollback()
-    return render_template('500.html'), 500
-
-@app.cli.command("init-db")
-def init_db_command():
-    """CLI command to create the database tables."""
-    db.create_all()
-    print("✅ Initialized the database.")
-
-if __name__ == '__main__':
+if __name__ == "__main__":
     with app.app_context():
         db.create_all()
     app.run()
