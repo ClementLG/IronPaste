@@ -1,19 +1,23 @@
 services:
   ironpaste:
     build: .
-    #ports:
-      #- "5005:5005" # to expose on your host
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:5005:5005"
     volumes:
-      - .:/app
-    environment:
-      - FLASK_DEBUG=0
-      - FLASK_CONFIG=production
-      - DATABASE_URL=sqlite:////app/instance/prod.db
+      - ironpaste_data:/app/instance
     env_file:
       - .env
-    command: >
-      sh -c "mkdir -p instance &&
-             if [ ! -d 'migrations' ]; then flask db init; fi &&
-             flask db migrate -m 'Initial migration' || true &&
-             flask db upgrade &&
-             gunicorn --bind 0.0.0.0:5005 app:app"
+    environment:
+      - FLASK_CONFIG=production
+      - DATABASE_URL=${DATABASE_URL:-sqlite:////app/instance/prod.db}
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+
+volumes:
+  ironpaste_data:

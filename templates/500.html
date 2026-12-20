@@ -1,12 +1,14 @@
 {% extends "layout.html" %}
 
-{% block title %}500 Internal Server Error{% endblock %}
+{% block title %}500 Internal Server Error - IronPaste{% endblock %}
 
 {% block content %}
-<div class="has-text-centered">
-    <h1 class="title is-1">500</h1>
-    <p class="subtitle is-3">Internal Server Error</p>
-    <p>Something went wrong on our end. Please try again later.</p>
-    <a href="{{ url_for('index') }}" class="button is-primary mt-4">Go back to homepage</a>
+<div class="center-panel">
+    <p class="error-code">500</p>
+    <h2>Internal Server Error</h2>
+    <p class="help-text">Something went wrong on our end. Please try again later.</p>
+    <div class="mt-4">
+        <a href="{{ url_for('index') }}" class="btn btn-primary">Back to homepage</a>
+    </div>
 </div>
 {% endblock %}

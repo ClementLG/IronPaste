@@ -1,26 +1,35 @@
 # ironpaste/database.py
 
-from flask_sqlalchemy import SQLAlchemy
-from datetime import datetime
 from flask_migrate import Migrate
+from flask_sqlalchemy import SQLAlchemy
 
 db = SQLAlchemy()
 migrate = Migrate()
 
+
 class Paste(db.Model):
     """
-    Represents a paste in the database.
-    """
-    __tablename__ = 'pastes'
+    Represents a stored paste.
 
-    id = db.Column(db.String(8), primary_key=True)
-    encrypted_content = db.Column(db.Text, nullable=False)
-    is_encrypted = db.Column(db.Boolean, nullable=False, default=False)
-    language = db.Column(db.String(50), nullable=True)
-    created_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow)
-    expires_at = db.Column(db.DateTime, nullable=True)
+    Privacy by design:
+    - No creation timestamp or author IP is stored.
+    - For encrypted pastes, `language` is always NULL (stored inside the
+      client-side encrypted payload instead).
+    - `delete_token_hash` stores only the SHA-256 hex digest of a 256-bit
+      random deletion token returned once to the creator.
+    """
+
+    __tablename__ = "pastes"
+
+    id = db.Column(db.String(32), primary_key=True)
+    content = db.Column(db.Text, nullable=False)
+    content_size = db.Column(db.Integer, nullable=False, default=0)
+    is_encrypted = db.Column(db.Boolean, nullable=False, default=True)
+    language = db.Column(db.String(32), nullable=True)
+    delete_token_hash = db.Column(db.String(64), nullable=False)
+    expires_at = db.Column(db.DateTime, nullable=False, index=True)
     max_reads = db.Column(db.Integer, nullable=True)
     read_count = db.Column(db.Integer, nullable=False, default=0)
 
-    def __repr__(self):
-        return f'<Paste {self.id}>'
+    def __repr__(self) -> str:
+        return f"<Paste {self.id}>"

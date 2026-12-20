@@ -1,25 +1,33 @@
-# Use an official Python runtime as a parent image
-FROM python:3.11-slim
+FROM python:3.12-slim
 
-# Set the working directory in the container
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    FLASK_APP=app.py \
+    FLASK_CONFIG=production
+
 WORKDIR /app
 
-# Copy the dependencies file to the working directory
 COPY requirements.txt .
-
-# Install any needed packages specified in requirements.txt
 RUN pip install --no-cache-dir -r requirements.txt
-RUN pip install --no-cache-dir gunicorn
 
-# Copy the rest of the application's code to the working directory
-COPY . .
+# Create a non-root user and persistent data directory
+RUN groupadd --system ironpaste \
+    && useradd --system --gid ironpaste --home-dir /app --shell /usr/sbin/nologin ironpaste \
+    && mkdir -p /app/instance
 
-# Expose the port the app runs on
+COPY --chown=ironpaste:ironpaste app.py config.py database.py ./
+COPY --chown=ironpaste:ironpaste static ./static
+COPY --chown=ironpaste:ironpaste templates ./templates
+
+RUN chown -R ironpaste:ironpaste /app/instance
+
+USER ironpaste
+
 EXPOSE 5005
 
-# Define environment variables
-ENV FLASK_APP=app.py
-ENV FLASK_CONFIG=production
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+    CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:5005/health', timeout=3)"
 
-# Command to run the application
-CMD ["gunicorn", "--bind", "0.0.0.0:5005", "app:app"]
+# Note: For SQLite, keep workers=1 with threads to avoid write contention.
+# For PostgreSQL + Redis rate-limiting, scale --workers as needed.
+CMD ["sh", "-c", "flask init-db && exec gunicorn --bind 0.0.0.0:5005 --workers 1 --threads 4 --timeout 30 --access-logfile - --error-logfile - app:app"]

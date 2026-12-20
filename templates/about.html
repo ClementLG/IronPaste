@@ -1,20 +1,43 @@
 {% extends "layout.html" %}
 
+{% block title %}About - IronPaste{% endblock %}
+
 {% block content %}
-<div class="content">
-    <h2 class="title is-2">About IronPaste</h2>
-    <p>IronPaste is a secure, zero-knowledge pastebin. This means that all encryption and decryption of your pastes happens directly in your browser. The server only stores the encrypted data and has no way of knowing what the original content is. Your secrets are safe with IronPaste.</p>
+<div class="prose">
+    <h2>About IronPaste</h2>
+    <p>
+        IronPaste is a hardened, ephemeral, zero-knowledge pastebin built for confidentiality.
+        All encryption, decryption, syntax highlighting, Markdown rendering, and QR code generation happen strictly inside your browser—the server never sees your plaintext, password, or chosen language on encrypted pastes.
+    </p>
 
-    <h3 class="title is-3">How it works</h3>
-    <p>When you create a paste, the content is encrypted using AES-256. The encryption key is generated in your browser and is included in the URL you get, but after a '#' symbol. This part of the URL, called the 'fragment', is never sent to the server. This ensures that only people with the full URL can decrypt and view the paste.</p>
-
-    <h3 class="title is-3">Features</h3>
+    <h3>Post-Quantum Resistance (Current NIST &amp; ANSSI Standards)</h3>
+    <p>
+        IronPaste’s end-to-end encryption is <strong>post-quantum resistant according to current NIST and ANSSI cryptographic standards</strong>:
+    </p>
     <ul>
-        <li><strong>End-to-End Encryption:</strong> Your data is encrypted and decrypted in your browser.</li>
-        <li><strong>Self-Destructing Pastes:</strong> Set an expiration time or a maximum number of reads for your pastes.</li>
-        <li><strong>Syntax Highlighting:</strong> Automatic language detection and syntax highlighting for code snippets.</li>
+        <li><strong>Purely Symmetric 256-Bit Cryptography:</strong> Payloads are encrypted exclusively with <strong>AES-256-GCM</strong> and keys derived via <strong>PBKDF2-HMAC-SHA512</strong> with 256-bit salts and 256-bit generated passwords (43 URL-safe characters, ~258 bits of entropy). Unlike RSA or classical ECC, symmetric encryption is not broken by Shor’s quantum algorithm.</li>
+        <li><strong>Grover Margin (&ge; 128-Bit Post-Quantum Security):</strong> Even against an idealized quantum attacker running Grover’s search algorithm (which halves effective symmetric key length), 256-bit keys and SHA-512/SHA-256 retain at least <strong>128 bits of post-quantum security</strong>, protecting stored pastes against <em>“Harvest Now, Decrypt Later”</em> threats when used with a strong or generated password.</li>
     </ul>
-    <h3 class="title is-3">Disclaimer of Liability</h3>
-    <p>The operator of this service is not responsible for the content of any paste created by users. The responsibility for the content lies solely with the user who created the paste. Users of this service agree not to submit any content that is illegal, defamatory, or malicious.</p>
+
+    <h3>Security Architecture</h3>
+    <ul>
+        <li><strong>Authenticated Encryption &amp; Size Padding:</strong> Payloads (text + language metadata) are padded to 256-byte buckets to obscure exact length and encrypted locally with the Web Crypto API using a random 96-bit IV and Authenticated Associated Data (AAD) binding the envelope header.</li>
+        <li><strong>Universal Hardened KDF (PBKDF2-HMAC-SHA512):</strong> Keys are derived natively via Web Crypto using 600,000 iterations (or 1,000,000 in High mode) and marked non-extractable—compatible with every desktop and mobile browser without requiring WebAssembly.</li>
+        <li><strong>Strictly Ephemeral Pastes:</strong> Every paste must have a bounded lifetime between <strong>1 minute and 30 days maximum</strong> (enforced both client-side and server-side)—no eternal storage is permitted.</li>
+        <li><strong>URL Fragment Privacy:</strong> Optional password fragments (<code>#...</code>) are never transmitted to the server and are stripped from the address bar right after decryption. Local SVG QR codes are generated offline in the browser for quick device-to-device sharing.</li>
+        <li><strong>Authenticated Deletion:</strong> Every paste receives a 256-bit random deletion token shown once to the creator; the server stores only its SHA-256 hash and verifies it in constant time.</li>
+        <li><strong>Atomic Read Limits &amp; Burn-After-Reading:</strong> Limited-read pastes enforce exact read counts atomically on the server and require explicit confirmation before the final destructive read.</li>
+        <li><strong>Pure-DOM Rendering &amp; Zero Trackers:</strong> Syntax highlighting and Markdown rendering use strictly DOM APIs (zero <code>innerHTML</code>), block external tracking images, and run under a strict <code>default-src 'none'</code> / <code>script-src 'self'</code> CSP with <code>Referrer-Policy: no-referrer</code> and <code>Cache-Control: no-store</code>.</li>
+        <li><strong>Storage Quotas &amp; Rate Limiting:</strong> Server-side rate limits and global storage/paste quotas prevent disk exhaustion DoS while automatically purging expired pastes.</li>
+    </ul>
+
+    <h3>Disclaimer</h3>
+    <p>
+        The operator of this service has no technical ability to inspect encrypted pastes and assumes no responsibility for user-submitted content. Users are solely responsible for ensuring their use complies with applicable laws.
+    </p>
+
+    <div class="mt-4">
+        <a href="{{ url_for('index') }}" class="btn btn-primary">Create a new paste</a>
+    </div>
 </div>
 {% endblock %}
