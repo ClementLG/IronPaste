@@ -6,6 +6,7 @@
   let currentResolvedLang = 'text';
   let currentRenderMode = 'code'; // 'code' or 'markdown'
   let cachedEncryptedPayload = null;
+  let pendingHashPassword = '';
   let lastCreatedPaste = null;
 
   const EXTENSION_MAP = {
@@ -30,6 +31,7 @@
   window.addEventListener('pagehide', () => {
     currentPlaintext = '';
     cachedEncryptedPayload = null;
+    pendingHashPassword = '';
     lastCreatedPaste = null;
   });
 
@@ -599,6 +601,12 @@
         expiresIn: data.expires_in,
       };
 
+      // Immediately wipe plaintext & password from hidden form DOM inputs
+      contentInput.value = '';
+      passwordInput.value = '';
+      passwordInput.type = 'password';
+      updateToggleIcon(document.getElementById('toggle-password-visibility'), false);
+
       displayResult(lastCreatedPaste);
     } catch (error) {
       showFeedback(errBox, error.message || 'Could not create paste. Please try again.', true);
@@ -667,6 +675,11 @@
 
     const pasteId = document.body.dataset.pasteId;
     if (!pasteId) return;
+
+    // Immediately extract and strip any #password fragment from the address bar
+    // even before showing the burn-after-reading confirmation screen.
+    pendingHashPassword = safeDecodeHash();
+    stripUrlHash();
 
     const willBurn = pasteView.dataset.willBurn === 'true';
     const burnGate = document.getElementById('burn-gate');
@@ -808,7 +821,10 @@
     try {
       const response = await fetch(`/api/pastes/${encodeURIComponent(pasteId)}/read`, {
         method: 'POST',
-        headers: { Accept: 'application/json' },
+        headers: {
+          Accept: 'application/json',
+          'X-Requested-With': 'IronPaste',
+        },
       });
 
       const data = await response.json().catch(() => ({}));
@@ -830,8 +846,8 @@
       // Keep encrypted envelope in memory so password retries never re-fetch
       cachedEncryptedPayload = data.content;
 
-      const hashPassword = safeDecodeHash();
-      // Remove password fragment from address bar right after reading it
+      const hashPassword = pendingHashPassword || safeDecodeHash();
+      pendingHashPassword = '';
       stripUrlHash();
 
       if (hashPassword) {

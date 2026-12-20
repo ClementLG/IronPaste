@@ -65,6 +65,8 @@ class IronPasteSecurityTestCase(unittest.TestCase):
         self.assertIn("default-src 'none'", csp)
         self.assertIn("script-src 'self'", csp)
         self.assertIn("style-src 'self'", csp)
+        self.assertIn("img-src 'self'", csp)
+        self.assertNotIn("data:", csp)
         self.assertIn("frame-ancestors 'none'", csp)
         self.assertNotIn("cloudflare", csp)
 
@@ -73,7 +75,9 @@ class IronPasteSecurityTestCase(unittest.TestCase):
         self.assertIn("noindex", resp.headers.get("X-Robots-Tag", ""))
         self.assertEqual(resp.headers.get("X-Frame-Options"), "DENY")
         self.assertEqual(resp.headers.get("Cross-Origin-Opener-Policy"), "same-origin")
+        self.assertEqual(resp.headers.get("Cross-Origin-Embedder-Policy"), "require-corp")
         self.assertEqual(resp.headers.get("Cross-Origin-Resource-Policy"), "same-origin")
+        self.assertEqual(resp.headers.get("X-Permitted-Cross-Domain-Policies"), "none")
 
         # Ensure zero external CDN references in rendered HTML
         html = resp.get_data(as_text=True)
@@ -671,6 +675,88 @@ class IronPasteSecurityTestCase(unittest.TestCase):
         self.assertIn("Post-Quantum", about_html)
         self.assertIn("NIST", about_html)
         self.assertIn("ANSSI", about_html)
+
+    def test_csrf_cross_site_burn_blocked(self):
+        cr = self.client.post(
+            "/api/pastes",
+            json={"content": "burn-secret", "isEncrypted": True, "maxReads": 1, "expiration": 3600},
+        )
+        self.assertEqual(cr.status_code, 201)
+        paste_id = cr.get_json()["id"]
+
+        # Cross-site fetch / form submission via Sec-Fetch-Site must be blocked with 403
+        r_sfs = self.client.post(
+            f"/api/pastes/{paste_id}/read",
+            headers={"Sec-Fetch-Site": "cross-site"},
+        )
+        self.assertEqual(r_sfs.status_code, 403)
+
+        # Cross-origin Origin header must be blocked with 403
+        r_origin = self.client.post(
+            f"/api/pastes/{paste_id}/read",
+            headers={"Origin": "https://evil.example"},
+        )
+        self.assertEqual(r_origin.status_code, 403)
+
+        # Sandboxed iframe Origin: null must be blocked with 403
+        r_null = self.client.post(
+            f"/api/pastes/{paste_id}/read",
+            headers={"Origin": "null"},
+        )
+        self.assertEqual(r_null.status_code, 403)
+
+        # Legacy browser cross-origin Referer (without Origin/Sec-Fetch-Site) must be blocked with 403
+        r_ref = self.client.post(
+            f"/api/pastes/{paste_id}/read",
+            headers={"Referer": "https://evil.example/phish"},
+        )
+        self.assertEqual(r_ref.status_code, 403)
+
+        # Paste must STILL exist (not burned by any of the blocked CSRF attempts!)
+        r_ok = self.client.post(
+            f"/api/pastes/{paste_id}/read",
+            headers={"Sec-Fetch-Site": "same-origin", "Origin": "http://localhost"},
+        )
+        self.assertEqual(r_ok.status_code, 200)
+        self.assertTrue(r_ok.get_json()["burned"])
+
+    def test_paste_id_rejects_trailing_newline(self):
+        from app import is_valid_paste_id
+
+        self.assertFalse(is_valid_paste_id("abcdefgh1234\n"))
+        self.assertFalse(is_valid_paste_id("abcdefgh1234\r\n"))
+        self.assertEqual(self.client.get("/abcdefgh1234%0A").status_code, 404)
+
+    def test_trusted_hosts_blocks_host_header_injection(self):
+        host_app = create_app(
+            "testing",
+            config_overrides={"TRUSTED_HOSTS": ["paste.example.com"]},
+        )
+        c = host_app.test_client()
+        # Trusted host works
+        self.assertEqual(c.get("/", headers={"Host": "paste.example.com"}).status_code, 200)
+        # Local Docker healthcheck host auto-allowed
+        self.assertEqual(c.get("/health", headers={"Host": "127.0.0.1"}).status_code, 200)
+        # Spoofed evil host rejected with 400
+        self.assertEqual(c.get("/", headers={"Host": "evil.attacker.com"}).status_code, 400)
+
+    def test_nul_byte_and_oversized_delete_token_rejected(self):
+        r_nul = self.client.post(
+            "/api/pastes",
+            json={"content": "hello\x00world", "isEncrypted": False, "language": "text", "expiration": 3600},
+        )
+        self.assertEqual(r_nul.status_code, 400)
+
+        cr = self.client.post(
+            "/api/pastes",
+            json={"content": "valid", "isEncrypted": True, "expiration": 3600},
+        )
+        paste_id = cr.get_json()["id"]
+        r_big_tok = self.client.delete(
+            f"/api/pastes/{paste_id}",
+            headers={"X-Delete-Token": "A" * 512},
+        )
+        self.assertEqual(r_big_tok.status_code, 403)
 
 
 if __name__ == "__main__":

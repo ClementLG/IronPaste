@@ -43,11 +43,16 @@ class Config:
     RATELIMIT_STORAGE_URI = os.environ.get("RATELIMIT_STORAGE_URI", "memory://")
     RATELIMIT_HEADERS_ENABLED = True
     RATELIMIT_CREATE = os.environ.get("RATELIMIT_CREATE", "30 per hour;10 per minute")
+    RATELIMIT_VIEW = os.environ.get("RATELIMIT_VIEW", "120 per minute")
     RATELIMIT_READ = os.environ.get("RATELIMIT_READ", "120 per hour;30 per minute")
     RATELIMIT_DELETE = os.environ.get("RATELIMIT_DELETE", "30 per hour;10 per minute")
 
     # Reverse proxy support (set to 1 behind Nginx/Traefik/Caddy)
     TRUSTED_PROXY_COUNT = int(os.environ.get("TRUSTED_PROXY_COUNT", "0"))
+
+    # Optional comma-separated list of allowed Host headers (prevents Host Header Injection)
+    _raw_hosts = os.environ.get("TRUSTED_HOSTS", "").strip()
+    TRUSTED_HOSTS = [h.strip() for h in _raw_hosts.split(",") if h.strip()] or None
 
     DEBUG = False
     TESTING = False

@@ -8,18 +8,20 @@ import secrets
 import threading
 import time
 from datetime import datetime, timedelta, timezone
+from urllib.parse import urlparse
 
 from flask import Flask, Response, abort, jsonify, render_template, request
 from flask_limiter import Limiter
 from flask_limiter.util import get_remote_address
 from flask_talisman import Talisman
 from sqlalchemy import and_, delete, event, func, inspect, or_, text, update
+from werkzeug.exceptions import SecurityError
 from werkzeug.middleware.proxy_fix import ProxyFix
 
 from config import config_by_name
 from database import Paste, db, migrate
 
-PASTE_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{8,32}$")
+PASTE_ID_PATTERN = re.compile(r"\A[A-Za-z0-9_-]{8,32}\Z")
 
 ALLOWED_LANGUAGES = frozenset(
     {
@@ -43,6 +45,7 @@ ALLOWED_LANGUAGES = frozenset(
 )
 
 _cleanup_lock = threading.Lock()
+_quota_lock = threading.Lock()
 _last_cleanup_ts = 0.0
 
 
@@ -57,7 +60,7 @@ def hash_delete_token(token: str) -> str:
 
 
 def is_valid_paste_id(paste_id: str) -> bool:
-    return bool(PASTE_ID_PATTERN.match(paste_id))
+    return bool(PASTE_ID_PATTERN.fullmatch(paste_id))
 
 
 def _compute_asset_version(static_folder: str | None) -> str:
@@ -134,6 +137,15 @@ def create_app(
     if config_overrides:
         app.config.update(config_overrides)
 
+    # Always keep localhost/127.0.0.1 in TRUSTED_HOSTS when configured so local Docker healthchecks pass
+    trusted_hosts = app.config.get("TRUSTED_HOSTS")
+    if trusted_hosts:
+        normalized = list(trusted_hosts)
+        for local_host in ("127.0.0.1", "localhost"):
+            if local_host not in normalized:
+                normalized.append(local_host)
+        app.config["TRUSTED_HOSTS"] = normalized
+
     if selected == "production":
         secret = app.config.get("SECRET_KEY")
         if not secret or len(secret) < 32:
@@ -181,12 +193,12 @@ def create_app(
                 cursor.execute("PRAGMA busy_timeout=5000")
                 cursor.close()
 
-    # Strict self-hosted Content Security Policy (zero external origins)
+    # Strict self-hosted Content Security Policy (zero external origins, no data: URIs)
     csp = {
         "default-src": "'none'",
         "script-src": "'self'",
         "style-src": "'self'",
-        "img-src": "'self' data:",
+        "img-src": "'self'",
         "font-src": "'self'",
         "connect-src": "'self'",
         "form-action": "'self'",
@@ -220,10 +232,42 @@ def create_app(
         session_cookie_samesite="Strict",
     )
 
+    @app.before_request
+    def enforce_same_origin_on_mutations():
+        """
+        Block cross-site CSRF on state-changing requests (including cross-site
+        burn-after-reading attacks via simple HTML <form> or no-cors fetch),
+        while still allowing legitimate non-browser API clients (curl/CLI).
+        """
+        if request.method not in ("POST", "PUT", "PATCH", "DELETE"):
+            return None
+
+        fetch_site = (request.headers.get("Sec-Fetch-Site") or "").strip().lower()
+        if fetch_site and fetch_site not in ("same-origin", "none"):
+            return jsonify({"error": "Cross-site requests are not allowed."}), 403
+
+        origin = (request.headers.get("Origin") or "").strip()
+        expected_origin = request.host_url.rstrip("/").lower()
+        if origin:
+            if origin.lower() != expected_origin:
+                return jsonify({"error": "Cross-origin requests are not allowed."}), 403
+        elif not fetch_site:
+            # Fallback for legacy browsers / WebViews that send Referer without Origin/Sec-Fetch-Site
+            referer = (request.headers.get("Referer") or "").strip()
+            if referer:
+                parsed = urlparse(referer)
+                ref_origin = f"{parsed.scheme}://{parsed.netloc}".lower() if parsed.scheme and parsed.netloc else ""
+                if ref_origin != expected_origin:
+                    return jsonify({"error": "Cross-origin requests are not allowed."}), 403
+
+        return None
+
     @app.after_request
     def add_privacy_headers(response: Response) -> Response:
         response.headers.setdefault("Cross-Origin-Opener-Policy", "same-origin")
+        response.headers.setdefault("Cross-Origin-Embedder-Policy", "require-corp")
         response.headers.setdefault("Cross-Origin-Resource-Policy", "same-origin")
+        response.headers.setdefault("X-Permitted-Cross-Domain-Policies", "none")
 
         if not request.path.startswith("/static/"):
             response.headers["X-Robots-Tag"] = "noindex, nofollow, noarchive"
@@ -321,6 +365,8 @@ def create_app(
         content = data.get("content")
         if not isinstance(content, str) or not content.strip():
             return jsonify({"error": "Content must be a non-empty string."}), 400
+        if "\x00" in content:
+            return jsonify({"error": "Content must not contain NUL bytes."}), 400
 
         is_encrypted = data.get("isEncrypted", True)
         if not isinstance(is_encrypted, bool):
@@ -394,29 +440,30 @@ def create_app(
             )
         expires_at = utcnow_naive() + timedelta(seconds=expires_in)
 
-        if not check_storage_quota(content_bytes):
-            return (
-                jsonify({"error": "Server storage quota reached. Please try again later."}),
-                507,
+        delete_token = secrets.token_urlsafe(app.config.get("DELETE_TOKEN_BYTES", 32))
+
+        with _quota_lock:
+            if not check_storage_quota(content_bytes):
+                return (
+                    jsonify({"error": "Server storage quota reached. Please try again later."}),
+                    507,
+                )
+
+            paste_id = generate_id()
+            new_paste = Paste(
+                id=paste_id,
+                content=content,
+                content_size=content_bytes,
+                is_encrypted=is_encrypted,
+                language=language,
+                delete_token_hash=hash_delete_token(delete_token),
+                expires_at=expires_at,
+                max_reads=max_reads,
+                read_count=0,
             )
 
-        delete_token = secrets.token_urlsafe(app.config.get("DELETE_TOKEN_BYTES", 32))
-        paste_id = generate_id()
-
-        new_paste = Paste(
-            id=paste_id,
-            content=content,
-            content_size=content_bytes,
-            is_encrypted=is_encrypted,
-            language=language,
-            delete_token_hash=hash_delete_token(delete_token),
-            expires_at=expires_at,
-            max_reads=max_reads,
-            read_count=0,
-        )
-
-        db.session.add(new_paste)
-        db.session.commit()
+            db.session.add(new_paste)
+            db.session.commit()
 
         return (
             jsonify(
@@ -431,6 +478,7 @@ def create_app(
         )
 
     @app.route("/<paste_id>")
+    @limiter.limit(lambda: app.config.get("RATELIMIT_VIEW", "120 per minute"))
     def view_paste_page(paste_id: str):
         """Serves the paste viewing shell without consuming reads."""
         if not is_valid_paste_id(paste_id):
@@ -581,14 +629,17 @@ def create_app(
             if isinstance(body, dict) and isinstance(body.get("delete_token"), str):
                 token = body["delete_token"]
 
-        if not token or not isinstance(token, str) or not token.strip():
+        if not token or not isinstance(token, str):
             return jsonify({"error": "Missing deletion token."}), 403
+        token = token.strip()
+        if not token or len(token) > 256 or "\x00" in token:
+            return jsonify({"error": "Invalid deletion token."}), 403
 
         paste = db.session.get(Paste, paste_id)
         if paste is None:
             return jsonify({"error": "Paste not found."}), 404
 
-        candidate_hash = hash_delete_token(token.strip())
+        candidate_hash = hash_delete_token(token)
         if not hmac.compare_digest(paste.delete_token_hash, candidate_hash):
             return jsonify({"error": "Invalid deletion token."}), 403
 
@@ -601,6 +652,10 @@ def create_app(
 
     @app.errorhandler(400)
     def bad_request_error(error):
+        if isinstance(error, SecurityError):
+            if _wants_json_response():
+                return jsonify({"error": "Invalid Host header."}), 400
+            return Response("400 Bad Request: Untrusted Host.", status=400, mimetype="text/plain")
         if _wants_json_response():
             return jsonify({"error": "Bad request."}), 400
         return render_template("400.html"), 400
@@ -674,6 +729,13 @@ def ensure_schema() -> None:
             conn.execute(
                 text("UPDATE pastes SET content_size = LENGTH(content) WHERE content_size = 0")
             )
+    # Enforce bounded expiration on any legacy NULL rows
+    default_exp = utcnow_naive() + timedelta(days=30)
+    with db.engine.begin() as conn:
+        conn.execute(
+            text("UPDATE pastes SET expires_at = :exp WHERE expires_at IS NULL"),
+            {"exp": default_exp},
+        )
 
 
 app = create_app()

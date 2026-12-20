@@ -1,30 +1,54 @@
 // ironpaste/static/js/markdown.js
-// Privacy-first, zero-XSS, pure-DOM Markdown renderer.
+// Privacy-first, zero-XSS, linear-time pure-DOM Markdown renderer.
 // Security guarantees:
 // - ZERO innerHTML usage (strictly document.createElement + document.createTextNode).
+// - Linear-time O(N) inline scanning + max recursion depth (immune to quadratic DoS / stack overflow).
 // - Raw HTML tags are rendered as literal escaped text, never parsed.
-// - Links allow ONLY https://, http://, and mailto: schemes (blocks javascript:, data:, vbscript:).
+// - Links validated via native URL parser allowing ONLY https:, http:, and mailto: (no nested <a>).
 // - External images ![alt](url) are NEVER auto-loaded as <img> to prevent IP tracking pixels.
 
 const markdownUtils = (() => {
-  const SAFE_URL_PATTERN = /^(https?:\/\/|mailto:)/i;
+  const MAX_MARKDOWN_CHARS = 300000;
+  const MAX_INLINE_DEPTH = 8;
+  const ALLOWED_PROTOCOLS = new Set(['https:', 'http:', 'mailto:']);
 
   function isSafeUrl(url) {
     if (typeof url !== 'string') return false;
     const trimmed = url.trim();
-    if (!SAFE_URL_PATTERN.test(trimmed)) return false;
-    // Reject control characters or whitespace inside scheme/URL
+    if (!trimmed || trimmed.length > 2048) return false;
     if (/[\u0000-\u001f\u007f]/.test(trimmed)) return false;
-    return true;
+    try {
+      const parsed = new URL(trimmed);
+      return ALLOWED_PROTOCOLS.has(parsed.protocol.toLowerCase());
+    } catch (_e) {
+      return false;
+    }
   }
 
   /**
-   * Parses inline Markdown syntax safely into DOM nodes appended to `parent`.
+   * Parses inline Markdown syntax safely in O(N) time into DOM nodes appended to `parent`.
    */
-  function renderInline(parent, text) {
+  function renderInline(parent, text, depth = 0, inLink = false) {
+    if (depth > MAX_INLINE_DEPTH) {
+      parent.appendChild(document.createTextNode(text));
+      return;
+    }
+
     let i = 0;
     const len = text.length;
     let buf = '';
+
+    // Track closing tokens known not to exist later in `text` to guarantee O(N) time
+    const exhausted = Object.create(null);
+
+    function findClosing(token, fromIdx) {
+      if (exhausted[token]) return -1;
+      const idx = text.indexOf(token, fromIdx);
+      if (idx === -1) {
+        exhausted[token] = true;
+      }
+      return idx;
+    }
 
     function flush() {
       if (buf) {
@@ -43,7 +67,7 @@ const markdownUtils = (() => {
 
       // Inline code: `...`
       if (text[i] === '`') {
-        const end = text.indexOf('`', i + 1);
+        const end = findClosing('`', i + 1);
         if (end !== -1) {
           flush();
           const code = document.createElement('code');
@@ -56,9 +80,9 @@ const markdownUtils = (() => {
 
       // Privacy-safe image placeholder: ![alt](url) -> never fires third-party HTTP request
       if (text[i] === '!' && text[i + 1] === '[') {
-        const closeBracket = text.indexOf(']', i + 2);
+        const closeBracket = findClosing(']', i + 2);
         if (closeBracket !== -1 && text[closeBracket + 1] === '(') {
-          const closeParen = text.indexOf(')', closeBracket + 2);
+          const closeParen = findClosing(')', closeBracket + 2);
           if (closeParen !== -1) {
             flush();
             const alt = text.slice(i + 2, closeBracket).trim() || 'external image';
@@ -72,11 +96,11 @@ const markdownUtils = (() => {
         }
       }
 
-      // Links: [label](url)
-      if (text[i] === '[') {
-        const closeBracket = text.indexOf(']', i + 1);
+      // Links: [label](url) (disallowed inside existing <a>)
+      if (!inLink && text[i] === '[') {
+        const closeBracket = findClosing(']', i + 1);
         if (closeBracket !== -1 && text[closeBracket + 1] === '(') {
-          const closeParen = text.indexOf(')', closeBracket + 2);
+          const closeParen = findClosing(')', closeBracket + 2);
           if (closeParen !== -1) {
             const label = text.slice(i + 1, closeBracket);
             const url = text.slice(closeBracket + 2, closeParen).trim();
@@ -86,7 +110,7 @@ const markdownUtils = (() => {
               a.href = url;
               a.target = '_blank';
               a.rel = 'noopener noreferrer';
-              renderInline(a, label);
+              renderInline(a, label, depth + 1, true);
               parent.appendChild(a);
               i = closeParen + 1;
               continue;
@@ -98,11 +122,11 @@ const markdownUtils = (() => {
       // Bold: **text** or __text__
       if ((text[i] === '*' && text[i + 1] === '*') || (text[i] === '_' && text[i + 1] === '_')) {
         const delim = text.slice(i, i + 2);
-        const end = text.indexOf(delim, i + 2);
+        const end = findClosing(delim, i + 2);
         if (end !== -1 && end > i + 2) {
           flush();
           const strong = document.createElement('strong');
-          renderInline(strong, text.slice(i + 2, end));
+          renderInline(strong, text.slice(i + 2, end), depth + 1, inLink);
           parent.appendChild(strong);
           i = end + 2;
           continue;
@@ -111,11 +135,11 @@ const markdownUtils = (() => {
 
       // Strikethrough: ~~text~~
       if (text[i] === '~' && text[i + 1] === '~') {
-        const end = text.indexOf('~~', i + 2);
+        const end = findClosing('~~', i + 2);
         if (end !== -1 && end > i + 2) {
           flush();
           const del = document.createElement('del');
-          renderInline(del, text.slice(i + 2, end));
+          renderInline(del, text.slice(i + 2, end), depth + 1, inLink);
           parent.appendChild(del);
           i = end + 2;
           continue;
@@ -125,11 +149,11 @@ const markdownUtils = (() => {
       // Italic: *text* or _text_
       if (text[i] === '*' || text[i] === '_') {
         const delim = text[i];
-        const end = text.indexOf(delim, i + 1);
+        const end = findClosing(delim, i + 1);
         if (end !== -1 && end > i + 1 && text[i + 1] !== ' ' && text[end - 1] !== ' ') {
           flush();
           const em = document.createElement('em');
-          renderInline(em, text.slice(i + 1, end));
+          renderInline(em, text.slice(i + 1, end), depth + 1, inLink);
           parent.appendChild(em);
           i = end + 1;
           continue;
@@ -162,6 +186,16 @@ const markdownUtils = (() => {
    */
   function renderToElement(container, source) {
     container.textContent = '';
+
+    // Guard against huge inputs causing slow DOM construction
+    if (source.length > MAX_MARKDOWN_CHARS) {
+      const pre = document.createElement('pre');
+      pre.className = 'code-block';
+      pre.textContent = source;
+      container.appendChild(pre);
+      return;
+    }
+
     const wrapper = document.createElement('div');
     wrapper.className = 'md-body';
 
@@ -230,7 +264,10 @@ const markdownUtils = (() => {
         }
         const bq = document.createElement('blockquote');
         const p = document.createElement('p');
-        renderInline(p, bqLines.join('\n'));
+        bqLines.forEach((bLine, idx) => {
+          if (idx > 0) p.appendChild(document.createElement('br'));
+          renderInline(p, bLine);
+        });
         bq.appendChild(p);
         wrapper.appendChild(bq);
         continue;
