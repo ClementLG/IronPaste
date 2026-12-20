@@ -72,7 +72,24 @@ By default Gunicorn prints access logs to stdout. To avoid logging client IPs or
 | `DELETE` | `/api/pastes/<paste_id>` (alias: `/api/delete/<paste_id>`) | Delete a paste. Requires header `X-Delete-Token: <token>` (or JSON `{"delete_token": "..."}`). |
 | `GET` | `/health` | Health check endpoint returning `{"status": "ok"}`. |
 
-## CLI Commands
+## CLI Client (`ironpaste_cli.py`)
+
+A standalone zero-knowledge Python CLI client is included in [cli/ironpaste_cli.py](cli/ironpaste_cli.py) (100% interoperable with the browser's `v: 2` AES-256-GCM / PBKDF2-SHA512 format):
+
+```bash
+pip install -r cli/requirements.txt
+export IRONPASTE_URL="https://paste.example.com"
+
+# Pipe logs with burn-after-reading and 1h expiration
+journalctl -u nginx -n 100 | python cli/ironpaste_cli.py send --expire 1h --reads 1
+
+# Fetch & decrypt in the terminal
+python cli/ironpaste_cli.py get "https://paste.example.com/<id>#<password>"
+```
+
+See [cli/README.md](cli/README.md) for the complete CLI documentation and security notes.
+
+## CLI Commands (Server)
 
 - `flask init-db` — Create database tables.
 - `flask cleanup-expired` — Immediately purge all expired pastes (can be scheduled via cron).

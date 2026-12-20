@@ -14,4 +14,5 @@ instance
 *.sqlite
 *.sqlite3
 tests
+cli
 logo_ironpaste.png
