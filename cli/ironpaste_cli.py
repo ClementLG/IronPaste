@@ -80,6 +80,8 @@ MAX_RESPONSE_BYTES = 5 * 1024 * 1024
 HTTP_TIMEOUT_SECONDS = 30
 
 PASTE_ID_PATTERN = re.compile(r"\A[A-Za-z0-9_-]{8,32}\Z")
+DELETE_TOKEN_PATTERN = re.compile(r"\A[A-Za-z0-9_-]{16,256}\Z")
+CONTROL_CHARS_PATTERN = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 DURATION_PATTERN = re.compile(r"\A(\d+)\s*([smhd])?\Z", re.IGNORECASE)
 
 PASSWORD_CHARSET = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_"
@@ -376,6 +378,12 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
         raise urllib.error.HTTPError(req.full_url, code, f"Redirect blocked ({code})", headers, fp)
 
 
+def _sanitize_terminal_text(text: str, max_len: int = 300) -> str:
+    """Strip ANSI/control characters from untrusted server error text before printing."""
+    cleaned = CONTROL_CHARS_PATTERN.sub(" ", text).strip()
+    return cleaned[:max_len]
+
+
 def _api_request(
     method: str,
     url: str,
@@ -415,22 +423,25 @@ def _api_request(
         try:
             body = json.loads(raw.decode("utf-8"))
             if isinstance(body, dict) and isinstance(body.get("error"), str):
-                err_msg = f"HTTP {exc.code}: {body['error']}"
+                err_msg = f"HTTP {exc.code}: {_sanitize_terminal_text(body['error'])}"
         except Exception:
             if exc.reason:
-                err_msg = f"HTTP {exc.code}: {exc.reason}"
+                err_msg = f"HTTP {exc.code}: {_sanitize_terminal_text(str(exc.reason))}"
         raise IronPasteError(err_msg) from None
     except urllib.error.URLError as exc:
         raise IronPasteError(f"Network error: {exc.reason}") from None
 
 
 def _write_output_file(path: Path, content: str, force: bool = False) -> None:
-    """Write decrypted output safely with restrictive permissions (0600 on POSIX)."""
+    """Write decrypted output safely with 0600 permissions (POSIX) and symlink protection."""
+    if path.is_symlink():
+        raise IronPasteError(f"Refusing to write to symlink: {str(path)!r}.")
     if path.exists() and not force:
         raise IronPasteError(
             f"Refusing to overwrite existing file {str(path)!r}. Pass --force to overwrite."
         )
     flags = os.O_WRONLY | os.O_CREAT | (os.O_TRUNC if force else os.O_EXCL)
+    flags |= getattr(os, "O_NOFOLLOW", 0)
     fd = os.open(str(path), flags, 0o600)
     try:
         with os.fdopen(fd, "w", encoding="utf-8", newline="") as fh:
@@ -459,13 +470,16 @@ def cmd_send(args: argparse.Namespace) -> int:
         if args.reads < 1 or args.reads > MAX_READS_LIMIT:
             raise IronPasteError(f"--reads must be between 1 and {MAX_READS_LIMIT}.")
 
-    # Read content from file or stdin
+    # Read content from file or stdin with strict memory bound
     detected_lang = "text"
     if args.file:
         src = Path(args.file)
         if not src.is_file():
             raise IronPasteError(f"File not found: {args.file}")
-        raw_bytes = src.read_bytes()
+        if src.stat().st_size > MAX_PASTE_SIZE_BYTES:
+            raise IronPasteError("File exceeds maximum paste size of 1 MiB.")
+        with src.open("rb") as fh:
+            raw_bytes = fh.read(MAX_PASTE_SIZE_BYTES + 1)
         if len(raw_bytes) > MAX_PASTE_SIZE_BYTES:
             raise IronPasteError("File exceeds maximum paste size of 1 MiB.")
         try:
@@ -476,7 +490,9 @@ def cmd_send(args: argparse.Namespace) -> int:
     else:
         if sys.stdin.isatty():
             print("Enter paste content, then press Ctrl+D (Linux/macOS) or Ctrl+Z + Enter (Windows):", file=sys.stderr)
-        content = sys.stdin.read()
+        content = sys.stdin.read(MAX_PASTE_SIZE_BYTES + 1)
+        if len(content) > MAX_PASTE_SIZE_BYTES:
+            raise IronPasteError("Input exceeds maximum paste size of 1 MiB.")
 
     if not content.strip():
         raise IronPasteError("Content cannot be empty.")
@@ -529,6 +545,10 @@ def cmd_send(args: argparse.Namespace) -> int:
 
     paste_id = resp["id"]
     delete_token = resp["delete_token"]
+    if not isinstance(paste_id, str) or not PASTE_ID_PATTERN.fullmatch(paste_id):
+        raise IronPasteError("Server returned an invalid paste ID.")
+    if not isinstance(delete_token, str) or not DELETE_TOKEN_PATTERN.fullmatch(delete_token):
+        raise IronPasteError("Server returned an invalid deletion token.")
     paste_url = f"{base_url}/{paste_id}"
     if is_encrypted and args.with_password and password:
         paste_url = f"{paste_url}#{urllib.parse.quote(password, safe='')}"
