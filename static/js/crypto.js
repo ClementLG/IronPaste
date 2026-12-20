@@ -21,12 +21,18 @@ const cryptoUtils = (() => {
     },
   };
 
+  const VERSION_KDF_MAP = {
+    1: 'PBKDF2-SHA256',
+    2: 'PBKDF2-SHA512',
+  };
+
   const SUPPORTED_KDFS = {
     'PBKDF2-SHA256': { hash: 'SHA-256', minIter: 100000, saltBytes: 16 },
     'PBKDF2-SHA512': { hash: 'SHA-512', minIter: 210000, saltBytes: 32 },
   };
 
   const MAX_PBKDF2_ITERATIONS = 5000000;
+  const MAX_PASSWORD_LENGTH = 1024;
   const IV_BYTES = 12;
   const PAD_BLOCK_BYTES = 256;
   const CHUNK_SIZE = 0x8000; // 32 KiB chunks to prevent call stack overflow
@@ -106,6 +112,9 @@ const cryptoUtils = (() => {
    */
   async function encryptPayload(text, language, password, strength = 'standard') {
     ensureWebCrypto();
+    if (typeof password !== 'string' || password.length === 0 || password.length > MAX_PASSWORD_LENGTH) {
+      throw new Error(`Password must be between 1 and ${MAX_PASSWORD_LENGTH} characters.`);
+    }
     const profile = KDF_PROFILES[strength] || KDF_PROFILES.standard;
     const kdfSpec = SUPPORTED_KDFS[profile.name];
 
@@ -153,12 +162,14 @@ const cryptoUtils = (() => {
   async function decryptPayload(envelopeStr, password) {
     try {
       ensureWebCrypto();
+      if (typeof password !== 'string' || password.length === 0 || password.length > MAX_PASSWORD_LENGTH) {
+        return null;
+      }
       const envelope = JSON.parse(envelopeStr);
       if (
         !envelope ||
-        (envelope.v !== 1 && envelope.v !== 2) ||
-        typeof envelope.kdf !== 'string' ||
-        !Object.prototype.hasOwnProperty.call(SUPPORTED_KDFS, envelope.kdf) ||
+        !Object.prototype.hasOwnProperty.call(VERSION_KDF_MAP, envelope.v) ||
+        envelope.kdf !== VERSION_KDF_MAP[envelope.v] ||
         typeof envelope.iter !== 'number' ||
         !Number.isInteger(envelope.iter) ||
         typeof envelope.salt !== 'string' ||

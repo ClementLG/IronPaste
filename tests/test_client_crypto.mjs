@@ -119,12 +119,15 @@ console.log('Crypto OK: High KDF strength (1M SHA-512)');
   console.log('Crypto OK: v1 PBKDF2-SHA256 backward compatibility');
 }
 
-// Test D: Wrong password, AAD tampering, and iteration DoS/downgrade rejected
+// Test D: Wrong password, AAD tampering, KDF-version mismatch, oversized password, and iteration DoS/downgrade rejected
 assert.equal(await cryptoUtils.decryptPayload(encrypted, 'wrong-password'), null);
+assert.equal(await cryptoUtils.decryptPayload(encrypted, 'x'.repeat(2000)), null);
+await assert.rejects(() => cryptoUtils.encryptPayload('hi', 'text', 'x'.repeat(2000)));
 assert.equal(await cryptoUtils.decryptPayload(JSON.stringify({ ...envObj, iter: 600001 }), trickyPassword), null);
+assert.equal(await cryptoUtils.decryptPayload(JSON.stringify({ ...envObj, kdf: 'PBKDF2-SHA256' }), trickyPassword), null);
 assert.equal(await cryptoUtils.decryptPayload(JSON.stringify({ ...envObj, iter: 999999999 }), trickyPassword), null);
 assert.equal(await cryptoUtils.decryptPayload(JSON.stringify({ ...envObj, iter: 100 }), trickyPassword), null);
-console.log('Crypto OK: wrong password, AAD tampering & iteration bounds rejected');
+console.log('Crypto OK: wrong/oversized password, AAD tampering, KDF pinning & iteration bounds rejected');
 
 // Test E: Large payload (~259 KiB) encrypts/decrypts without stack overflow
 const largeText = 'IronPaste-Large-Test-Line-0123456789\n'.repeat(7000);
@@ -198,6 +201,8 @@ const domSandbox = vm.createContext({
   Uint8Array,
   Array,
   Set,
+  Object,
+  URL,
   JSON,
   RegExp,
   Math,
@@ -279,7 +284,24 @@ const qrCodeUtils = vm.runInContext('qrCodeUtils', domSandbox);
   assert.equal(allNodes.filter((n) => n.tagName === 'table').length, 1);
   assert.equal(allNodes.filter((n) => n.tagName === 'input').length, 2);
   assert.equal(allNodes.filter((n) => n.tagName === 'pre').length, 1);
-  console.log('Markdown OK: pure-DOM rendering, XSS blocked, unsafe schemes blocked, tracking pixels blocked');
+
+  // Verify O(N) resistance against quadratic unclosed-delimiter DoS & deep nesting
+  const dosHost = makeFakeNode('div');
+  const dosPayload = '['.repeat(40000) + '`'.repeat(40000) + '*'.repeat(40000);
+  const t0 = performance.now();
+  markdownUtils.renderToElement(dosHost, dosPayload);
+  const elapsedMs = performance.now() - t0;
+  assert.ok(elapsedMs < 500, `Markdown parser took too long on pathological input: ${elapsedMs}ms`);
+
+  // Verify native URL scheme checks
+  assert.equal(markdownUtils.isSafeUrl('https://example.com/a'), true);
+  assert.equal(markdownUtils.isSafeUrl('mailto:user@example.com'), true);
+  assert.equal(markdownUtils.isSafeUrl('javascript:alert(1)'), false);
+  assert.equal(markdownUtils.isSafeUrl('vbscript:msgbox(1)'), false);
+  assert.equal(markdownUtils.isSafeUrl('data:text/html,hi'), false);
+  assert.equal(markdownUtils.isSafeUrl('//evil.example/x'), false);
+
+  console.log(`Markdown OK: pure-DOM, XSS/tracker blocked, linear-time DoS check (${Math.round(elapsedMs)}ms)`);
 }
 
 // ---------------------------------------------------------------------------

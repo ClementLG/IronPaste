@@ -29,5 +29,5 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
     CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:5005/health', timeout=3)"
 
 # Note: For SQLite, keep workers=1 with threads to avoid write contention.
-# For PostgreSQL + Redis rate-limiting, scale --workers as needed.
-CMD ["sh", "-c", "flask init-db && exec gunicorn --bind 0.0.0.0:5005 --workers 1 --threads 4 --timeout 30 --access-logfile - --error-logfile - app:app"]
+# Set GUNICORN_ACCESS_LOG=/dev/null in .env for strict zero-access-log privacy mode.
+CMD ["sh", "-c", "flask init-db && exec gunicorn --bind 0.0.0.0:5005 --workers 1 --threads 4 --timeout 30 --limit-request-line 4094 --limit-request-fields 50 --limit-request-field_size 4096 --access-logfile \"${GUNICORN_ACCESS_LOG:--}\" --error-logfile - app:app"]
